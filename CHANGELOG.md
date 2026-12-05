@@ -3,7 +3,7 @@
 All notable changes to EDKit.jl are recorded here, following
 [Keep a Changelog](https://keepachangelog.com/) and (loosely) SemVer.
 
-## [Unreleased] — targeting 0.6.0
+## [0.6.0] — 2026-12-05
 
 This release is the outcome of a full section-by-section review. It includes
 breaking changes; see each entry below.
