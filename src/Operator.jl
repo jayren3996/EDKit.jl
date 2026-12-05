@@ -414,7 +414,7 @@ function SparseArrays.sparse(opt::Operator)
     ni = dividerange(n, nt)
     accs = [SparseTripletAccumulator(Tv, Ti; sizehint=cld(hint, nt)) for _ in 1:nt]
     Threads.@threads for i in 1:nt
-        ws = _operator_workspace(source, target, representative)
+        local ws = _operator_workspace(source, target, representative)
         _accumulate_columns!(accs[i], opt, ni[i], source, target, ws)
     end
     rows, cols, vals = _merge_accumulators(accs)
@@ -649,7 +649,7 @@ function mul(opt::Operator, rhs::AbstractVecOrMat)
     outputs = Vector{typeof(target)}(undef, nt)
     Threads.@threads for i in 1:nt
         out = i == 1 ? target : zeros(ctype, size(target))
-        ws = _operator_workspace(source, dest, representative)
+        local ws = _operator_workspace(source, dest, representative)
         outputs[i] = _apply_columns!(out, opt, ranges[i], rhs, 1, source, dest, ws)
     end
     for i in 2:nt
