@@ -1,18 +1,7 @@
 # julia --project=/path/to/checkout --threads=1 benchmark/shared_primitives.jl
-using EDKit, LinearAlgebra, SparseArrays, Random, Statistics, Printf
+using EDKit, LinearAlgebra, SparseArrays, Random
 
-function measure(f, label)
-    f() # Warm the method before measuring.
-    times = Float64[]
-    allocations = Int[]
-    for _ in 1:7
-        GC.gc(false)
-        sample = @timed f()
-        push!(times, sample.time)
-        push!(allocations, sample.bytes)
-    end
-    @printf("%-38s %10.4f ms  %10d bytes\n", label, 1000median(times), Int(median(allocations)))
-end
+include("measure.jl")
 
 function main()
     BLAS.set_num_threads(1)

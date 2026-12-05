@@ -188,6 +188,32 @@ end
     @test length(SpinlessFermionBasis(Int128; L=67, N=1).I) == 67
 end
 
+@testset "Spinless fermion multi-sector enumeration" begin
+    L = 12
+    for T in (Int16, UInt16, Int128, BigInt), N in ([L, 1, 0, 1], L:-2:0),
+        small_N in (false, true), threaded in (false, true)
+        f = dgt -> dgt isa Vector{T} && dgt[1] != dgt[end]
+        expected = T[state + 1 for state in 0:(1 << L)-1 if count_ones(state) in N]
+        filtered = filter(expected) do i
+            state = Int(i) - 1
+            isodd(state) != isodd(state >> (L - 1))
+        end
+        b = SpinlessFermionBasis(T; L, N, small_N, threaded)
+        @test b.I isa Vector{T}
+        @test b.I == expected
+        @test SpinlessFermionBasis(T; L, N, small_N, threaded, f, alloc=1).I == filtered
+    end
+
+    for (T, L) in ((Int128, 67), (BigInt, 135)), small_N in (false, true)
+        N = UInt8[1, 0, 1]
+        expected = T[1; [1 + (one(T) << i) for i in 0:L-1]]
+        @test SpinlessFermionBasis(T; L, N, small_N).I == expected
+        @test SpinlessFermionBasis(T; L, N, small_N, f=dgt -> isone(dgt[1])).I == expected[end:end]
+    end
+    @test SpinlessFermionBasis(; L=0, N=[0, 0]).I == [1]
+    @test isempty(SpinlessFermionBasis(; L=0, N=[0], f=_ -> false).I)
+end
+
 @testset "Packed reflection and typed flip sectors" begin
     for T in (Int8, UInt8, Int32, UInt64, Int128, BigInt)
         L = T === BigInt ? 96 : min(96, 8sizeof(T) - 2)

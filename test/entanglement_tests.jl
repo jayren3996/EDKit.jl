@@ -280,6 +280,50 @@ end
     end
 end
 
+@testset "Fixed-charge Schmidt spectra" begin
+    for (b, T) in ((SpinlessFermionBasis(L=10, N=5), Float32),
+                   (ProjectedBasis(Int32; L=8, N=2), ComplexF32),
+                   (basis(L=8, N=4, k=1), ComplexF64),
+                   (TranslationalFermionBasis(L=8, N=4, k=1), ComplexF64),
+                   (basis(L=8, base=3, N=8, k=1), ComplexF64))
+        v = random_state(b; T)
+        for cut in (1:4, 3:5, [7, 3, 5, 1], Int[], collect(1:length(b)))
+            expected = svdvals(EDKit.schmidt(v, cut, b))
+            s = EDKit.ent_spec(v, cut, b)
+            @test eltype(s) === eltype(expected)
+            @test length(s) == length(expected)
+            @test issorted(s; rev=true)
+            @test s ≈ expected
+            @test ent_S(v, cut, b) ≈ EDKit.entropy(expected.^2) atol=64eps(real(T))
+        end
+    end
+
+    b = ProjectedBasis(L=8, N=2)
+    v = zeros(Float32, size(b, 1))
+    @test EDKit.ent_spec(v, 1:4, b) == zeros(Float32, 16)
+    @test eltype(EDKit.ent_spec(v, 1:4, b)) === Float32
+    @test ent_S(v, 1:4, b) == 0
+    @test ent_S(v, 1:4, b; α=0, cutoff=-1) ≈ log(16)
+
+    # Nonzero amplitudes at different total charges can contribute new singular
+    # values, even at magnitudes too small for a default approximate comparison.
+    b = ProjectedBasis(L=6, f=dgt -> sum(dgt) in (1, 3))
+    v = zeros(size(b, 1))
+    v[findfirst(==(0b100110 + 1), b.I)] = 1
+    v[findfirst(==(0b000100 + 1), b.I)] = 1e-18
+    @test EDKit.ent_spec(v, 1:3, b)[2] ≈ 1e-18
+
+    b = FlipBasis(L=6, p=1)
+    v = zeros(size(b, 1))
+    v[1] = 1
+    @test EDKit.ent_spec(v, 1:3, b) ≈ [inv(sqrt(2)), inv(sqrt(2)), zeros(6)...]
+
+    b = SpinlessFermionBasis(Int128; L=72, N=1)
+    v = fill(inv(sqrt(72)), size(b, 1))
+    @test EDKit.ent_spec(v, [72, 1], b) ≈ [sqrt(70/72), sqrt(2/72), 0, 0]
+    @test ent_S(v, 1:36, b; α=0, cutoff=-1) ≈ log(37)
+end
+
 @testset "Schmidt coordinates for encoded and mixed-radix states" begin
     for b in (basis(L=6, N=3, k=1), TranslationParityBasis(L=6,N=3,p=-1),
               TranslationalBasis(L=5,base=3,N=4,k=1))

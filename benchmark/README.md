@@ -46,3 +46,8 @@ Schmidt matrices, reduced density matrices and level-spacing statistics, run
 `julia --project=. -t1 benchmark/shared_primitives.jl`. The script prints
 warmed median times and allocations and can be run against another checkout
 by changing `--project`.
+
+`julia --project=. -t1 benchmark/charge_and_operator_workflows.jl` measures
+entanglement entropy, conserved-operator searches, multisector basis
+construction, and translation sums of fermion operators. The same script
+includes dense, dilute, and charge-superposition cases.

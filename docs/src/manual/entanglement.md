@@ -63,10 +63,17 @@ Use the lower-level helpers when you want more control:
 - `α = Inf` gives the min-entropy `-log(maximum(p))` of the normalized retained probabilities,
 - other real orders use the retained support, including near `α = 1`.
 
-For dilute product-state sectors, `ent_S` and `ent_spec` compute the singular
-values using only subsystem configurations present in the basis. `ent_spec`
-includes the zeros of the full spectrum. `schmidt` and `rdm` retain their
-physical subsystem coordinates.
+With a fixed total digit sum, each charge on subsystem `A` pairs with one
+complementary charge on `B`. `ent_S` and `ent_spec` can compute the singular
+values of these blocks independently, including for disconnected cuts in a
+momentum sector. In complete binary charge sectors, the calculation can
+assemble the blocks directly when both subsystem rank tables fit within
+the size of the input state. For dilute or asymmetric projected sectors,
+each block can use only the subsystem configurations present in the basis.
+Superpositions of different total charges retain their coherence in a
+single coefficient matrix. `ent_spec` includes the zeros of the full
+spectrum, while `ent_S` can work with the smaller spectrum for a nonnegative
+cutoff. `schmidt` and `rdm` use physical subsystem coordinates.
 
 ## Custom Subsystem Bases
 

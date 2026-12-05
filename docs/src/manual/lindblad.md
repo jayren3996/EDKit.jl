@@ -53,7 +53,11 @@ The public inputs are either:
 - a low-level [`LiouvillianMap`](@ref) built from explicit dense or sparse
   Hamiltonian and jump matrices.
 
-`LiouvillianMap` takes a snapshot of those matrices at construction.
+`LiouvillianMap` takes a snapshot of those matrices at construction and keeps
+the supplied energy origin in `A.H`. For common dense and sparse Hamiltonians,
+its commutator cancels a uniform real diagonal before multiplication and
+uses the differences of represented diagonal energies for nonuniform levels.
+Direct Lindblad and Taylor applications use the same arithmetic.
 
 The outputs are always `DensityMatrix` objects. The solver is
 forward-only: requested times must be non-negative, and a persistent cache can

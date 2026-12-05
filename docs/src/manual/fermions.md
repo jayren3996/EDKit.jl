@@ -23,7 +23,9 @@ entries). The constructor compensates internally so users can write `N`
 directly as the particle number. Pass `N = [n1, n2, …]` to construct the
 union of several fixed-N sectors (representatives are sorted), or `nf` as a
 filling fraction shorthand; the constructor errors if `nf * L` is not an
-integer.
+integer. For a broad union such as even particle numbers, EDKit can scan the
+occupation labels once and count occupied bits. Dilute unions such as
+`N = [1, 2]` can enumerate just the requested sectors.
 
 ## Local operators
 

@@ -161,12 +161,36 @@ result.values
 result.vectors[:, 1]
 ```
 
-The search uses dense matrices, so system size is limited. It normalizes
-candidate scales before identifying dependent directions, and uses a residual
-SVD to resolve small commutators. `result.rank`, `result.discarded`, and
+For sparse inputs, the search can form the commutators with sparse matrix
+products and retain just the matrix coordinates where a search column is
+nonzero. It still uses the full Hilbert-space dimension for trace
+normalization. Dense inputs and products with substantial fill can use the
+dense path. The number of retained coordinates and candidates determines
+the size of the residual SVD. Candidate scales are normalized before
+identifying dependent directions. `result.rank`, `result.discarded`, and
 `result.residuals` help diagnose the solution. Use `exclude=[H]` to restrict
-the search to operators Hilbert–Schmidt orthogonal to a known charge. The
-relative rank tolerance applies to singular values after candidate scaling.
+the search to operators Hilbert–Schmidt orthogonal to a known charge. With
+real coefficients, both `conserved_operators` and `eigenstate_operators`
+constrain the real part of the Hilbert–Schmidt inner product. With complex
+coefficients, they constrain the full inner product. Both compare the overlap
+with the full norm of each exclusion, including components outside the
+candidate space. The relative rank tolerance applies to singular values after
+candidate scaling.
+
+In the operator metric, a projected direction near the roundoff scale can be
+recomputed from its stored local terms before normalization. Diagonal local
+matrix elements enter as an average over the distinct configurations of an
+orbit. For ordinary local spin matrices and a pure translation of order at
+most 64 with a known exact character, the search can also distinguish exact
+phase cancellation from a small surviving matrix element. This includes
+`basis(L=..., k=...)` and the real momentum sectors of `TranslationalBasis`.
+Other phase actions use the usual numerical projection. An explicit matrix
+supplies its own coordinates. The coefficient metric continues to measure
+residuals for the represented input matrices.
+
+Exact phase cancellation is tested before rounding a surviving value to the
+output type. An accuracy error identifies an unresolved nonzero entry. On
+Julia 1.10 and 1.11 the caller can retry with higher `BigFloat` precision.
 The default real coefficients require Hermitian candidates; use
 `coefficients=:complex` for a general operator space. Operators constructed in a constrained or symmetry
 basis are searched within that basis, so the result describes conservation

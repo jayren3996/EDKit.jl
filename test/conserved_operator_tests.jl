@@ -59,6 +59,92 @@
     @test norm(recovered - Matrix(current)) / norm(Matrix(current)) < 1e-10
 end
 
+@testset "Sparse conserved-operator support" begin
+    d = 32
+    H = spdiagm(0 => collect(1.0:d))
+    P = sparse([1], [1], [1.0], d, d)
+    X = sparse([1, 2], [2, 1], [1.0, 1.0], d, d)
+    Y = sparse([1, 2], [2, 1], ComplexF64[-im, im], d, d)
+    outside = sparse([d], [d], [1.0], d, d)
+
+    # Zero rows and a zero commutator must retain the original diagnostics.
+    dependent = conserved_operators(H, [P, 2P, 3P, zero(P)])
+    @test dependent.rank == 1
+    @test dependent.values == [0.0]
+    @test dependent.singular_values ≈ [sqrt(3), 0, 0] atol=1e-12
+    @test size(dependent.discarded) == (4, 3)
+    @test norm(hcat(vec(P), vec(2P), vec(3P), vec(zero(P))) * dependent.discarded) < 1e-12
+    @test conserved_operators(H, [P, zero(P)]; metric=:coefficients).values == [0.0, 0.0]
+
+    # The imaginary component participates in real coefficient searches, and
+    # the norm of an exclusion includes entries outside the candidates' support.
+    candidates = [P, X, Y]
+    excluded = conserved_operators(H, candidates; exclude=[Y])
+    @test excluded.excluded_rank == 1
+    @test excluded.values ≈ [0, 1] atol=1e-12
+    @test conserved_operators(H, candidates; exclude=[Y + 1e12outside]).excluded_rank == 0
+
+    up = sparse([1], [2], [1.0], d, d)
+    down = copy(up')
+    for matrices in ([up, down, P], [Matrix(up), down, P])
+        result = conserved_operators(H, matrices; coefficients=:complex, exclude=[up + im * down])
+        @test result.excluded_rank == 1
+        @test result.values ≈ [0, 1] atol=1e-12
+        @test result.vectors' * result.overlap * result.vectors ≈ I
+        for (c, residual) in zip(eachcol(result.vectors), result.residuals)
+            Q = sum(c .* matrices)
+            @test abs(dot(up + im * down, Q)) < 1e-12
+            @test residual ≈ norm(H * Q - Q * H) / sqrt(d) atol=1e-12
+        end
+    end
+
+    # Two sparse stars have a commutator that fills the off-diagonal block.
+    star = sparse(fill(1, d - 1), 2:d, ones(d - 1), d, d)
+    weighted = star * H
+    star_H = star + star'
+    star_Q = weighted + weighted'
+    fit = conserved_operators(star_H, [star_H, star_Q])
+    dense = conserved_operators(Matrix(star_H), Matrix.([star_H, star_Q]))
+    @test fit.values ≈ dense.values atol=1e-12
+    @test fit.commutator ≈ dense.commutator
+end
+
+@testset "Projected operator-search roundoff" begin
+    b = basis(L=12, N=6, k=1, threaded=false)
+    H = trans_inv_operator(spin((1.0, "xx"), (1.0, "yy"), (0.7, "zz")), 2, b)
+    canceled = operator(spin("z"), [1], b)
+    nonconserved = trans_inv_operator(spin("zz"), 2, b)
+    fit = conserved_operators(H, [H, canceled, 1e-20 * nonconserved])
+    reference = conserved_operators(H, [H, nonconserved])
+    @test fit.rank == 2
+    @test fit.values ≈ reference.values atol=1e-12
+    @test iszero(fit.vectors[2, :])
+    @test iszero(fit.overlap[2, 2])
+    @test conserved_operators(H, [H, nonconserved]; exclude=[canceled]).excluded_rank == 0
+    @test_throws ArgumentError conserved_operators(H, [canceled])
+    @test_throws ArgumentError conserved_operators(H, [im * canceled])
+
+    exchange = trans_inv_operator(spin((1.0, "xx"), (1.0, "yy")), 2, b)
+    id1 = operator(1e16 * spin("I"), [1], b)
+    id2 = operator(1e16 * spin("I"), [2], b)
+    shifted = conserved_operators(H, [id1 - id2 + exchange])
+    @test shifted.rank == 1
+    @test shifted.values ≈ conserved_operators(H, [exchange]).values
+
+    flat = conserved_operators(H, [canceled]; metric=:coefficients)
+    h, z = sparse(H), sparse(canceled)
+    @test only(flat.residuals) ≈ norm(h * z - z * h) / sqrt(size(h, 1))
+
+    d = 32
+    Hm = spdiagm(0 => collect(1.0:d))
+    anti = sparse([1], [2], [1e-30], d, d)
+    anti = anti - anti'
+    @test_throws ArgumentError conserved_operators(Hm, [anti])
+    @test_throws ArgumentError conserved_operators(Hm, [anti + 1e16I])
+    @test_throws ArgumentError conserved_operators(Hm, [anti + (1e16 + im) * I])
+    @test_throws ArgumentError conserved_operators(Hm, [Matrix(anti + 1e16I)])
+end
+
 @testset "Shared operator-search optimization" begin
     X = [0.0 1; 1 0]
     Y = ComplexF64[0 -im; im 0]

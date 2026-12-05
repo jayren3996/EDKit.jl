@@ -390,6 +390,46 @@
         @test Hm ≈ Hm'  # already Hermitian
         Hdouble = Array(-(H_hop + adjoint(H_hop)))
         @test Hdouble ≈ -2 * Hm
+        @test Array(trans_inv_fermion_operator("nn", [2, 1], Bf)) ==
+              2 * Array(fermion_operator("nn", [1, 2], Bf))
+    end
+
+    @testset "Batched fermion translations" begin
+        L = 5
+        B = SpinlessFermionBasis(; L)
+        for (ops, support) in ((("n", "z", "I", "+", "-"), [3]),
+                               (("+-", "-+", "++", "--", "nn"), [3, 1]))
+            for op in ops
+                H = trans_inv_fermion_operator(op, support, B)
+                expected = sum(Array(fermion_operator(op, mod1.(support .+ t, L), B))
+                               for t in 0:L-1)
+                @test Array(H) == expected
+            end
+        end
+
+        B1 = SpinlessFermionBasis(L=1)
+        @test Array(trans_inv_fermion_operator("+", 1, B1)) == Array(fermion_operator("+", 1, B1))
+        for L in (2, 4), op in ("++", "--")
+            Bpair = SpinlessFermionBasis(; L)
+            H = trans_inv_fermion_operator(op, [1, 1 + L ÷ 2], Bpair)
+            @test length(H) == 1
+            @test iszero(sparse(H))
+        end
+
+        Bk = TranslationalFermionBasis(; L, N=2, k=1)
+        E = EDKit.basis_embedding(Bk)
+        H = trans_inv_fermion_operator("-+", [4, 1], Bk)
+        expected = E' * sparse(trans_inv_fermion_operator("-+", [4, 1], B)) * E
+        @test Array(H) ≈ expected
+        @test sparse(H) ≈ expected
+        x = ones(ComplexF64, size(Bk, 2))
+        @test matrixfree(H) * x ≈ expected * x
+
+        # Changing one translated coefficient must leave other terms alone.
+        H = trans_inv_fermion_operator("+-", [1, 3], B)
+        expected = Array(H) + Array(fermion_operator("+-", [1, 3], B))
+        nonzeros(first(H.M).endpoint) .*= 2
+        @test Array(H) == expected
     end
 
     @testset "fermion_operator on TensorBasis and ProjectedBasis(base=2)" begin
@@ -582,6 +622,10 @@ end
     @test transition_action(hop, odd, odd, ψ) == opposite_parity * ψ
     @test Array(operator(hop.M, hop.I, odd)) == Array(opposite_parity)
     @test sparse(im * (hop + adjoint(hop)) / 2) == im * (expected + expected') / 2
+
+    translated_hop = trans_inv_fermion_operator("+-", [1, 2], even)
+    @test length(translated_hop) == L
+    @test maximum(Base.summarysize, translated_hop.M) < 2^12
 
     large = SpinlessFermionBasis(UInt128; L=8sizeof(Int) - 1, N=1)
     @test_throws ArgumentError fermion_operator("+-", [1, length(large)], large)

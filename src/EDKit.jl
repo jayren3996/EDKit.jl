@@ -46,12 +46,12 @@ include("MatrixFree.jl")
 include("ToolKit.jl")
 
 include("algorithms/ConservedOperators.jl")
-
-for file in sort(readdir("$(@__DIR__)/algorithms/"))
-    if file[end-2:end] == ".jl" && file != "ConservedOperators.jl"
-        include("$(@__DIR__)/algorithms/$file")
-    end
-end
+include("algorithms/SearchOrbitProjection.jl")
+include("algorithms/SearchPhaseProjection.jl")
+include("algorithms/Lindblad.jl")
+include("algorithms/LindbladEvolution.jl")
+include("algorithms/QIM.jl")
+include("algorithms/TimeEvolution.jl")
 
 include("ITensors/Interface.jl")
 include("ITensors/ITensorsKit.jl")

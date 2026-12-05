@@ -109,42 +109,244 @@ ent_spec(v::AbstractVector, Aind::AbstractVector{<:Integer}, b::AbstractBasis)
 Compute the Schmidt singular values of a state across a bipartition.
 
 Returns:
-- The singular values of the Schmidt matrix produced by [`schmidt`](@ref).
+- The singular values of the Schmidt matrix produced by [`schmidt`](@ref),
+  in descending order, including the full zero multiplicity.
 """
 ent_spec(v::AbstractVector, sites::AbstractVector{<:Integer}, b::AbstractBasis) =
     svdvals(schmidt(v, sites, b))
 
-ent_spec(v::AbstractVector, sites::AbstractVector{<:Integer}, b::_ProjectedProductBasis) =
+const _ChargeSchmidtBasis = Union{_ProjectedProductBasis,TranslationOrbitBasis,DiscreteOrbitBasis,AbelianBasis}
+
+ent_spec(v::AbstractVector, sites::AbstractVector{<:Integer}, b::_ChargeSchmidtBasis) =
     _schmidt_values(v, sites, b, true)
 
-_schmidt_values(v, sites, b, pad) = ent_spec(v, sites, b)
+_schmidt_values(v, sites, b, pad, cutoff=0) = ent_spec(v, sites, b)
 
-function _schmidt_values(v, sites, b::_ProjectedProductBasis, pad)
-    # In a dilute product basis most rows and columns vanish. In denser
-    # sectors the full matrix costs less than mapping every occupied entry.
-    length(v) <= div(b.B^length(b), 16) || return svdvals(schmidt(v, sites, b))
+function _schmidt_values(v, sites, b::_ChargeSchmidtBasis, pad, cutoff=0)
     _check_schmidt_input(v, sites, b)
+    T = promote_type(Int, eltype(v), eltype(b))
+    if b isa _ProjectedProductBasis
+        dilute = length(v) <= div(b.B^length(b), 16)
+        if b.B == 2
+            values = _binary_projected_schmidt_values(T, v, sites, b, pad, cutoff, dilute)
+            isnothing(values) || return values
+        end
+        dilute && return _compact_schmidt_values(T, v, sites, b, pad)
+    end
+    # A state in a dense multicharge basis may still have single-charge support.
+    if T <: LinearAlgebra.BlasFloat && min(length(sites), length(b) - length(sites)) > 1
+        values = _charge_schmidt_values(T, v, sites, b, pad || cutoff < 0)
+        isnothing(values) || return values
+    end
+    svdvals(schmidt(v, sites, b))
+end
+
+function _binary_projected_schmidt_values(T, v, sites, b, pad, cutoff, dilute)
+    na = length(sites)
+    nb = length(b) - na
+    full = pad || (!dilute && cutoff < 0)
+
+    if T <: LinearAlgebra.BlasFloat && !isempty(v)
+        total = count_ones(first(b.I) - one(b.B))
+        # Every stored configuration matters for the compact zero count.
+        if all(i -> count_ones(i - one(b.B)) == total, b.I)
+            # The complete sector has length(v) block entries by Vandermonde's
+            # identity. Each rank table must also fit within that bound.
+            if min(na, nb) > 1 && (length(v) >> max(na, nb)) > 0 &&
+                    binomial(big(length(b)), total) == length(v)
+                # For a complete sector the occupied row and column counts are
+                # the rank-table counts of the charges that can participate.
+                compact_zeros = dilute && cutoff < 0
+                return _charge_schmidt_values(T, v, sites, b, full, total; compact_zeros)
+            end
+            lo, hi = max(0, total - nb), min(na, total)
+            split = _binary_cut_labels(b, sites)
+            group = a -> count_ones(a) - lo + 1
+            values, compact = _compact_schmidt_blocks(T, v, b, split, group, hi - lo + 1)
+            full && return _pad_schmidt_values!(values, _full_dimension(b.B, min(na, nb)))
+            cutoff < 0 && return _pad_schmidt_values!(values, compact)
+            return values
+        end
+    end
+    nothing
+end
+
+function _binary_cut_labels(b, sites)
+    # Keep the original bit positions. Reordering the sites only permutes the
+    # Schmidt coordinates and has no effect on the singular values.
+    mask = zero(b.B)
+    for site in sites
+        mask |= one(b.B) << (length(b) - site)
+    end
+    let mask = mask
+        state -> (state & mask, state & ~mask)
+    end
+end
+
+function _compact_schmidt_values(T, v, sites, b, pad)
+    split = if b.B == 2
+        _binary_cut_labels(b, sites)
+    else
+        other = setdiff(1:length(b), sites)
+        digits = similar(b.dgt)
+        state -> begin
+            change!(digits, state + one(state); base=b.B)
+            index(digits, sites; base=b.B), index(digits, other; base=b.B)
+        end
+    end
+    values, _ = _compact_schmidt_blocks(T, v, b, split, _ -> 1, 1)
+    pad && _pad_schmidt_values!(values, _full_dimension(b.B, min(length(sites), length(b) - length(sites))))
+    values
+end
+
+function _compact_schmidt_blocks(T, v, b, split::F, group::G, groups) where {F,G}
+    rows = [Dict{typeof(b.B),Int}() for _ in 1:groups]
+    cols = [empty(row) for row in rows]
+    indices = Vector{CartesianIndex{3}}(undef, length(v))
+    for i in eachindex(v)
+        a, c = split(content(b, i) - one(b.B))
+        q = group(a)
+        r = get!(rows[q], a, length(rows[q]) + 1)
+        s = get!(cols[q], c, length(cols[q]) + 1)
+        indices[i] = CartesianIndex(r, s, q)
+    end
+    blocks = [zeros(T, length(as), length(bs)) for (as, bs) in zip(rows, cols)]
+    for (i, rcq) in enumerate(indices)
+        r, c, q = Tuple(rcq)
+        blocks[q][r, c] = v[i]
+    end
+    values = T <: LinearAlgebra.BlasFloat ? _schmidt_block_values!(blocks) : svdvals(only(blocks))
+    values, min(sum(length, rows), sum(length, cols))
+end
+
+function _pad_schmidt_values!(values, len)
+    n = length(values)
+    n == len && return values
+    resize!(values, len)
+    fill!(view(values, n+1:len), 0)
+    values
+end
+
+# Rank each subsystem product label among labels with the same digit sum.
+function _charge_ranks(base, dim, maxcharge)
+    charge = zeros(Int, dim)
+    rank = Vector{Int}(undef, dim)
+    sizes = zeros(Int, maxcharge + 1)
+    divisor = _radix_divisor(base)
+    for code in 0:dim-1
+        high, digit = divrem(code, divisor)
+        q = charge[high + 1] + digit
+        charge[code + 1] = q
+        rank[code + 1] = (sizes[q + 1] += 1)
+    end
+    charge, rank, sizes
+end
+
+function _charge_schmidt_values(T, v, sites, b, pad)
+    i = findfirst(!iszero, v)
+    if isnothing(i)
+        n = pad ? _full_dimension(b.B, min(length(sites), length(b) - length(sites))) : 0
+        return zeros(real(T), n)
+    end
+    total = _fixed_schmidt_charge(v, b, i)
+    isnothing(total) && return nothing
+    _charge_schmidt_values(T, v, sites, b, pad, total)
+end
+
+function _charge_schmidt_values(T, v, sites, b, pad, total; compact_zeros=false)
+    base = Int(b.B)
     other = setdiff(1:length(b), sites)
-    dgt = similar(b.dgt)
-    rows = Dict{eltype(dgt),Int}()
-    cols = empty(rows)
-    indices = map(eachindex(v)) do i
-        change!(b, i, dgt)
-        r = get!(rows, index(dgt, sites; base=b.B), length(rows) + 1)
-        c = get!(cols, index(dgt, other; base=b.B), length(cols) + 1)
-        CartesianIndex(r, c)
-    end
-    M = zeros(promote_type(eltype(v), eltype(b)), length(rows), length(cols))
-    for (i, rc) in enumerate(indices)
-        M[rc] = v[i]
-    end
-    values = svdvals(M)
+    split = _charge_cut_indices(b, sites, other)
+    a_max, b_max = (base - 1) .* (length(sites), length(other))
+    aq, ar, as = _charge_ranks(base, _cut_dimension(b, sites), a_max)
+    _, br, bs = _charge_ranks(base, _cut_dimension(b, other), b_max)
+    lo, hi = max(0, total - b_max), min(a_max, total)
+    blocks = [zeros(T, as[q + 1], bs[total - q + 1]) for q in lo:hi]
+    _fill_charge_blocks!(blocks, split, v, b, aq, ar, br, lo)
+
+    values = _schmidt_block_values!(blocks)
     if pad
-        n = length(values)
-        resize!(values, b.B^min(length(sites), length(other)))
-        fill!(view(values, n+1:length(values)), 0)
+        _pad_schmidt_values!(values, _full_dimension(b.B, min(length(sites), length(other))))
+    elseif compact_zeros
+        n = min(sum(q -> as[q + 1], lo:hi), sum(q -> bs[total - q + 1], lo:hi))
+        _pad_schmidt_values!(values, n)
     end
     values
+end
+
+function _schmidt_block_values!(blocks::Vector{Matrix{T}}) where {T}
+    length(blocks) == 1 && return svdvals!(only(blocks))
+    values = real(T)[]
+    for block in blocks
+        append!(values, svdvals!(block))
+    end
+    sort!(values; rev=true)
+    values
+end
+
+function _fixed_schmidt_charge(v, b, i)
+    divisor = _radix_divisor(b.B)
+    charge = b.B == 2 ? count_ones : state -> begin
+        code = convert(typeof(b.B), state)
+        q = 0
+        while !iszero(code)
+            code, digit = divrem(code, divisor)
+            q += Int(digit)
+        end
+        q
+    end
+    _fixed_schmidt_charge(v, b, i, charge)
+end
+
+function _fixed_schmidt_charge(v, b, i, charge::F) where {F}
+    total = charge(content(b, i) - one(b.B))
+    dgt, workspace = _orbit_workspace(b)
+    fixed = Ref(true)
+    for j in eachindex(v)
+        # Use exact support and check the whole orbit, since a symmetry can
+        # change the charge of its representative.
+        iszero(v[j]) && continue
+        _foreach_encoded(b, j, dgt, workspace) do state, _
+            fixed[] &= charge(state) == total
+        end
+        fixed[] || return nothing
+    end
+    total
+end
+
+function _charge_cut_indices(b, sites, other)
+    if _is_contiguous_site_block(sites)
+        right = b.B^(length(b) - last(sites))
+        return _contiguous_cut_indices(b.B^length(sites), right)
+    end
+    digits = similar(b.dgt)
+    return state -> begin
+        change!(digits, state + one(state); base=b.B)
+        Int(index(digits, sites; base=b.B)), Int(index(digits, other; base=b.B))
+    end
+end
+
+function _contiguous_cut_indices(block, right)
+    rd, ad = _radix_divisor(right), _radix_divisor(block)
+    # A product label has digits [left | A | right]; the column keeps [left | right].
+    state -> begin
+        high, r = divrem(convert(typeof(right), state), rd)
+        l, a = divrem(high, ad)
+        Int(a) + 1, Int(l * right + r) + 1
+    end
+end
+
+function _fill_charge_blocks!(blocks, split::F, v, b, aq, ar, br, lo) where {F}
+    dgt, workspace = _orbit_workspace(b)
+    for i in eachindex(v)
+        coeff = v[i]
+        iszero(coeff) && continue
+        _foreach_encoded(b, i, dgt, workspace) do state, amplitude
+            a, c = split(state)
+            blocks[aq[a] - lo + 1][ar[a], br[c]] += coeff * amplitude
+        end
+    end
+    nothing
 end
 #-------------------------------------------------------------------------------------------------------------------------
 """
@@ -222,7 +424,7 @@ The singular values returned by [`ent_spec`](@ref) are squared into Schmidt
 probabilities before being passed to [`entropy`](@ref).
 """
 function ent_S(v::AbstractVector, Aind::AbstractVector{<:Integer}, b::AbstractBasis; α::Real=1, cutoff::Real=1e-20)
-    s = _schmidt_values(v, Aind, b, false)
+    s = _schmidt_values(v, Aind, b, false, cutoff)
     entropy(abs2.(s); α, cutoff)
 end
 #-------------------------------------------------------------------------------------------------------------------------
@@ -331,15 +533,13 @@ function schmidt(v::AbstractVector, Ainds::AbstractVector{<:Integer}, b::Abstrac
         left, block, right = _schmidt_block_dims(b, Ainds)
         M = zeros(promote_type(Int, eltype(v), eltype(b)), block, Base.checked_mul(left, right))
         dgt, workspace = _orbit_workspace(b)
-        # A product label has digits [left | A | right]; the column keeps [left | right].
-        right_div, block_div = _radix_divisor(right), _radix_divisor(block)
+        split = _contiguous_cut_indices(block, right)
         for i in eachindex(v)
             coeff = v[i]
             iszero(coeff) && continue
             _foreach_encoded(b, i, dgt, workspace) do state, amplitude
-                high, r = divrem(Int(state), right_div)
-                l, a = divrem(high, block_div)
-                M[a + 1, l * right + r + 1] += coeff * amplitude
+                a, c = split(state)
+                M[a, c] += coeff * amplitude
             end
         end
         return M

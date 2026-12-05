@@ -43,6 +43,12 @@ breaking changes; see each entry below.
   (`parityflip-2`).
 
 ### Fixed
+- Near-zero projected search directions can be rebuilt using orbit means
+  and, for supported pure translations, exact character cancellation.
+  The two operator searches use the full exclusion norm for their rank test.
+- Many-body Lindblad evolution preserves represented gaps in the presence of
+  large real energy offsets. Covariance construction handles unsigned occupations
+  and promotes fixed-width integer jumps before multiplication.
 - The dedicated spin-flip bases use the requested index width for the complement
   label. Serial basis enumeration preserves narrow index types, and
   unfiltered `ProjectedBasis(L=...)` returns the full product-state list.
@@ -109,6 +115,14 @@ breaking changes; see each entry below.
   always fully resolved on every accepted interval (`te-1`).
 
 ### Performance
+- Binary projected-basis Schmidt spectra choose direct or compact charge blocks
+  from the cut size and the occupied sector, including dilute asymmetric cuts.
+- Entanglement spectra and entropies can factor Schmidt matrices into
+  subsystem charge blocks when the state has a single total occupation.
+- Conserved-operator searches can restrict the residual and metric matrices
+  to their nonzero coordinates while retaining their SVD-based solver.
+- Dense unions of fermion-number sectors can enumerate all sectors in one
+  pass. Translated fermion terms are assembled in one batch.
 - Binary reflection and fixed-charge enumeration use bit operations. Sparse
   basis embeddings write sorted orbit columns directly, with scratch space
   independent of the number of full-space rows.

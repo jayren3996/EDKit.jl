@@ -62,8 +62,9 @@ stored matrices as read-only because it caches the sum of `L' * L`.
 
 This is the low-level linear map consumed by [`LindbladArnoldiCache`](@ref).
 """
-struct LiouvillianMap{TH, TL, TD, T <: Number}
+struct LiouvillianMap{TH, TL, TD, T <: Number, TC}
     H::TH
+    coherent::TC
     L::Vector{TL}
     D::TD
     dim::Int
@@ -97,7 +98,10 @@ function LiouvillianMap(H::AbstractMatrix, jumps::AbstractVector{<:AbstractMatri
             F' * F
         end, +, jumps)
     end
-    LiouvillianMap{typeof(H), eltype(jumps), typeof(D), T}(H, collect(jumps), D, d)
+    coherent = _prepare_hamiltonian(H)
+    LiouvillianMap{typeof(H), eltype(jumps), typeof(D), T, typeof(coherent)}(
+        H, coherent, collect(jumps), D, d
+    )
 end
 
 LiouvillianMap(lb::Lindblad) = LiouvillianMap(lb.H, lb.L)
@@ -120,6 +124,34 @@ end
     acc
 end
 
+_hamiltonian_rmul!(out, ρ, H) = mul!(out, ρ, H)
+
+# Use the wrapper's left multiplication to honor the stored triangle on
+# SparseArrays versions whose right multiplication uses the raw parent.
+_hamiltonian_rmul!(out, ρ, H::Hermitian{<:Any, <:AbstractSparseMatrix}) =
+    mul!(adjoint(out), H, adjoint(ρ))
+_hamiltonian_rmul!(out, ρ, H::Symmetric{<:Any, <:AbstractSparseMatrix}) =
+    mul!(transpose(out), H, transpose(ρ))
+
+function _coherent_apply!(out, H, ρ, tmp1, tmp2)
+    mul!(tmp1, H, ρ)
+    _hamiltonian_rmul!(tmp2, ρ, H)
+    @. out = -1im * (tmp1 - tmp2)
+    return out
+end
+
+function _coherent_apply!(out, H::_SplitHamiltonian, ρ, tmp1, tmp2)
+    mul!(tmp1, H.remainder, ρ)
+    _hamiltonian_rmul!(tmp2, ρ, H.remainder)
+    energies = H.energies
+    T = eltype(out)
+    @inbounds for j in axes(out, 2), i in axes(out, 1)
+        diagonal = _diagonal_product(T, energies[i], energies[j], ρ[i, j])
+        out[i, j] = -1im * (tmp1[i, j] - tmp2[i, j] + diagonal)
+    end
+    return out
+end
+
 function _liouvillian_apply!(y::AbstractVector, A::LiouvillianMap,
                              x::AbstractVector, ws::_LiouvillianWorkspace{T}) where {T}
     X, tmp1, tmp2 = ws.X, ws.tmp1, ws.tmp2
@@ -127,9 +159,7 @@ function _liouvillian_apply!(y::AbstractVector, A::LiouvillianMap,
     Y = reshape(y, A.dim, A.dim)
     fill!(Y, zero(T))
 
-    mul!(tmp1, A.H, X)
-    mul!(tmp2, X, A.H)
-    @. Y = -1im * (tmp1 - tmp2)
+    _coherent_apply!(Y, A.coherent, X, tmp1, tmp2)
 
     for L in A.L
         mul!(tmp1, L, X)

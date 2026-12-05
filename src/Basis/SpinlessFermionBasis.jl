@@ -2,8 +2,8 @@ export SpinlessFermionBasis
 """
     SpinlessFermionBasis{T<:Integer}
 
-Occupation-number basis for `L` spinless fermions, optionally restricted to a
-fixed particle-number sector.
+Occupation-number basis for `L` spinless fermions, optionally restricted to
+one or more particle-number sectors.
 
 Internally identical to a `base=2` [`ProjectedBasis`](@ref): each digit `dgt[i]`
 is `0` for an empty site and `1` for an occupied site. The distinct type
@@ -32,8 +32,10 @@ Arguments:
             if `nf * L` is not an integer or if combined with `N`.
 - `f`     : (Optional) predicate `f(dgt) -> Bool` further restricting which
             occupation strings are kept.
-- `alloc`, `threaded`, `small_N` : delegated to the same options as
-  [`ProjectedBasis`](@ref).
+- `alloc`, `threaded`, `small_N` : as in [`ProjectedBasis`](@ref). For multiple
+            sectors, `small_N=true` chooses between direct enumeration and a
+            single scan based on the number of candidate states. `small_N=false`
+            requests a scan when the full space fits a machine index range.
 """
 function SpinlessFermionBasis(dtype::DataType=Int64;
     L::Integer, N=nothing, nf::Union{Nothing, Real}=nothing, f=nothing,
@@ -58,14 +60,60 @@ function SpinlessFermionBasis(dtype::DataType=Int64;
             error("N=$N is out of range 0:$L for a $L-site spinless fermion basis.")
     elseif N isa AbstractVector
         isempty(N) && error("Multi-sector N must contain at least one particle number (got empty vector).")
-        all(0 .<= N .<= L) ||
-            error("Every entry of N must lie in 0:$L (got $N).")
+        all(n -> n isa Integer && 0 <= n <= L, N) ||
+            error("Every entry of N must be an integer in 0:$L (got $N).")
     end
 
-    # A fermion number counts occupied modes, the complement of the spin label.
-    indices(n) = _product_indices(f, L, isnothing(n) ? nothing : L - n, base, alloc, threaded, small_N)
-    I = N isa AbstractVector ? sort!(vcat(indices.(sort!(unique(N)))...)) : indices(N)
+    I = if N isa AbstractVector
+        weights = unique!(sort!(Int[n for n in N]))
+        _fermion_sector_indices(f, Int(L), weights, base, alloc, threaded, small_N)
+    else
+        # A fermion number counts occupied modes, the complement of the spin label.
+        _product_indices(f, L, isnothing(N) ? nothing : L - N, base, alloc, threaded, small_N)
+    end
     SpinlessFermionBasis(zeros(dtype, L), I, base)
+end
+
+function _fermion_sector_indices(f, L, weights, base::T, alloc, threaded, small_N) where T <: Integer
+    if L < 8sizeof(Int) - 1
+        maxnum = 1 << L
+        count = sum(n -> binomial(L, n), weights)
+        # Sparse sectors visit far fewer states with direct enumeration.
+        if !small_N || count >= maxnum ÷ 4
+            wanted = falses(L + 1)
+            for n in weights
+                wanted[n + 1] = true
+            end
+            nt = threaded ? min(Threads.nthreads(), maxnum) : 1
+            hint = isnothing(f) ? cld(count, nt) : min(alloc, count)
+            if nt == 1
+                return _scan_fermion_sectors(f, L, 1:maxnum, wanted, base, hint)
+            end
+            ranges = dividerange(maxnum, nt)
+            chunks = Vector{Vector{T}}(undef, nt)
+            Threads.@threads for t in 1:nt
+                rg = ranges[t]
+                chunks[t] = _scan_fermion_sectors(f, L, rg, wanted, base, min(hint, length(rg)))
+            end
+            return reduce(vcat, chunks)
+        end
+    end
+    sort!(reduce(vcat, [selectindex_N(f, L, L - n; base, alloc) for n in weights]))
+end
+
+function _scan_fermion_sectors(f, L, labels, wanted, base::T, hint) where T <: Integer
+    indices = T[]
+    sizehint!(indices, hint)
+    dgt = isnothing(f) ? nothing : zeros(T, L)
+    for i in labels
+        @inbounds wanted[count_ones(i - 1) + 1] || continue
+        if !isnothing(f)
+            change!(dgt, i; base)
+            f(dgt) || continue
+        end
+        push!(indices, i)
+    end
+    indices
 end
 
 copy(b::SpinlessFermionBasis) = SpinlessFermionBasis(deepcopy(b.dgt), b.I, b.B)

@@ -94,6 +94,98 @@ end
 #---------------------------------------------------------------------------------------------------
 # Lindblad Evolution
 #---------------------------------------------------------------------------------------------------
+# Keep a scalar real diagonal shift out of the matrix products. For a
+# nonuniform diagonal, applying the differences directly also protects close
+# levels within a Hamiltonian whose overall energy span is large.
+struct _SplitHamiltonian{TH, TE}
+    remainder::TH
+    energies::Vector{TE}
+end
+
+const _WritableHamiltonian = Union{Matrix, SparseMatrixCSC,
+    Diagonal{<:Any, <:Vector}, Bidiagonal{<:Any, <:Vector},
+    Tridiagonal{<:Any, <:Vector}, SymTridiagonal{<:Any, <:Vector}}
+const _HamiltonianWrapper = Union{Hermitian, Symmetric, UpperTriangular, LowerTriangular}
+
+_writable_hamiltonian(H) = false
+_writable_hamiltonian(H::_WritableHamiltonian) = true
+_writable_hamiltonian(H::_HamiltonianWrapper) = _writable_hamiltonian(parent(H))
+
+function _prepare_hamiltonian(H::AbstractMatrix)
+    T = eltype(H)
+    (_writable_hamiltonian(H) && isconcretetype(T) && T <: Union{Real, Complex}) || return H
+    R = real(T)
+    (isconcretetype(R) && R <: Union{Float16, Float32, Float64, Integer}) || return H
+    n = size(H, 1)
+    n == size(H, 2) && n > 0 || return H
+    offset = real(H[1, 1])
+    uniform = true
+    for i in 1:n
+        e = real(H[i, i])
+        isfinite(e) || return H
+        uniform &= e == offset
+    end
+    uniform && iszero(offset) && return H
+
+    # Subtracting equal finite diagonal values is exact. For a general
+    # diagonal, retain the original values for the pairwise differences.
+    F = copy(H)
+    for i in 1:n
+        e = real(H[i, i])
+        iszero(e) || (F[i, i] -= e)
+    end
+    _drop_hamiltonian_zeros!(F)
+    return uniform ? F : _SplitHamiltonian(F, R[real(H[i, i]) for i in 1:n])
+end
+
+_drop_hamiltonian_zeros!(H) = nothing
+_drop_hamiltonian_zeros!(H::SparseMatrixCSC) = dropzeros!(H)
+_drop_hamiltonian_zeros!(H::_HamiltonianWrapper) =
+    _drop_hamiltonian_zeros!(parent(H))
+
+@inline function _diagonal_real_type(::Type{T}, a, x) where {T}
+    if isconcretetype(T)
+        R = real(T)
+        isconcretetype(R) && return R
+    end
+    return float(promote_type(typeof(a), typeof(real(x))))
+end
+
+@inline function _diagonal_product(::Type{T}, a::AbstractFloat, b::AbstractFloat, x) where {T}
+    R = _diagonal_real_type(T, a, x)
+    ea, eb = R(a), R(b)
+    gap = ea - eb
+    isfinite(gap) && return gap * x
+    # The gap may overflow even when its product with x fits. Halve the
+    # opposite-sign energies first and restore the scale after multiplying.
+    return ((ea / 2 - eb / 2) * x) * 2
+end
+
+@inline function _diagonal_product(::Type{T}, a::Integer, b::Integer, x) where {T}
+    R = _diagonal_real_type(T, a, x)
+    return R(widen(a) - widen(b)) * x
+end
+@inline function _diagonal_product(::Type{T}, a::Unsigned, b::Unsigned, x) where {T}
+    R = _diagonal_real_type(T, a, x)
+    return (a >= b ? R(a - b) : -R(b - a)) * x
+end
+
+function _coherent_apply!(out, H, ρ)
+    mul!(out, H, ρ, -1im, false)
+    mul!(out, ρ, H, 1im, true)
+    return out
+end
+
+function _coherent_apply!(out, H::_SplitHamiltonian, ρ)
+    _coherent_apply!(out, H.remainder, ρ)
+    energies = H.energies
+    T = eltype(out)
+    @inbounds for j in axes(out, 2), i in axes(out, 1)
+        out[i, j] -= 1im * _diagonal_product(T, energies[i], energies[j], ρ[i, j])
+    end
+    return out
+end
+
 """
     *(lb::Lindblad, ρ::Matrix)
 
@@ -103,12 +195,13 @@ Returns:
 - The derivative-like matrix implied by the Lindblad equation, i.e. the right
   hand side of `dρ/dt = 𝓛(ρ)`.
 """
-function *(lb::Lindblad, ρ::Matrix)
-    H, L = lb.H, lb.L
+*(lb::Lindblad, ρ::Matrix) = _lindblad_apply(lb, ρ, _prepare_hamiltonian(lb.H))
+
+function _lindblad_apply(lb::Lindblad, ρ::Matrix, H)
+    L = lb.L
     T = complex(float(promote_type(eltype(lb), eltype(ρ))))
     out = Matrix{T}(undef, size(ρ))
-    mul!(out, H, ρ, -1im, false)
-    mul!(out, ρ, H, 1im, true)
+    _coherent_apply!(out, H, ρ)
     isempty(L) && return out
 
     LdL = zeros(T, size(L[1]))
@@ -136,10 +229,11 @@ Returns:
 function (lb::Lindblad)(dm::DensityMatrix, dt::Real=0.05; order::Integer=5)
     ρ = dm.ρ
     mat = Array(ρ)
-    dρ = dt * (lb * ρ)
+    H = _prepare_hamiltonian(lb.H)
+    dρ = dt * _lindblad_apply(lb, ρ, H)
     mat += dρ
-    for i = 2:order 
-        dρ = (dt/i) * (lb * dρ)
+    for i = 2:order
+        dρ = (dt/i) * _lindblad_apply(lb, dρ, H)
         mat += dρ
     end
     DensityMatrix(mat)
@@ -162,28 +256,56 @@ struct QuardraticLindblad{T1 <: Real, T2 <: Real, T3 <: Real}
     Z::Vector{Matrix{T3}}
 end
 #---------------------------------------------------------------------------------------------------
+const _IntegerJump = Union{Integer,Complex{<:Integer}}
+
+_jump_entry_type(x) = typeof(x)
+function _jump_entry_type(x::Complex{T}) where {T <: Integer}
+    isconcretetype(T) && return typeof(x)
+    Complex{promote_type(typeof(real(x)), typeof(imag(x)))}
+end
+
+_jump_storage_type(A) = isempty(A) ? Float64 : mapreduce(_jump_entry_type, promote_type, A)
+_jump_storage_type(A::SparseMatrixCSC) = _jump_storage_type(nonzeros(A))
+
+function _quadratic_product_input(A::AbstractMatrix{T}) where {T}
+    # Complex{Integer} is concrete but its fields still have abstract types.
+    type_erased = isconcretetype(T) ? T <: Complex{<:Integer} && !isconcretetype(real(T)) :
+        typeintersect(T, _IntegerJump) !== Union{}
+    if type_erased
+        S = _jump_storage_type(A)
+        work_type = S <: _IntegerJump && isbitstype(S) ? float(S) : S
+        return convert(AbstractMatrix{work_type}, A)
+    end
+    T <: _IntegerJump && isbitstype(T) ? float.(A) : A
+end
+
 """
     quadraticlindblad(H, L, M=Matrix[])
 
 Construct the quadratic Lindblad generator acting on Majorana covariance
 matrices from Hamiltonian matrix `H`, linear jump matrix `L`, and optional
 quadratic dissipative terms `M`.
+
+Fixed-width integer jump coefficients are converted to floating point before
+forming the jump products. Use `BigInt` coefficients for exact integer products.
 """
 function quadraticlindblad(
     H::AbstractMatrix,
     L::AbstractMatrix,
     M::AbstractVector{<:AbstractMatrix}=Matrix[]
 )
-    B = L * L'
+    Lwork = _quadratic_product_input(L)
+    B = Lwork * Lwork'
     X = H - 2 * real(B)
     Y = 4 * imag(B)
     if isempty(M)
         Z = Matrix{eltype(X)}[]
     else
-        X += 8 * sum(Ms^2 for Ms in M)
-        Z = [4 * Ms for Ms in M]
+        Mwork = map(_quadratic_product_input, M)
+        X += 8 * sum(Ms^2 for Ms in Mwork)
+        Z = [convert(Matrix, 4 * Ms) for Ms in Mwork]
     end
-    QuardraticLindblad(X, Y, Z)
+    QuardraticLindblad(convert(Matrix, X), convert(Matrix, Y), Z)
 end
 
 #---------------------------------------------------------------------------------------------------
@@ -206,6 +328,8 @@ end
 
 Construct a [`CovarianceMatrix`](@ref) either from an explicit covariance
 matrix `Γ` or from a vector of mode occupations `n`.
+For an integer occupation vector of length `N`, the upper-right block is
+diagonal with entries `1 - 2n[i]`, evaluated in the promoted floating-point type.
 """
 function covariancematrix(Γ::AbstractMatrix{<:Real})
     N = size(Γ, 1) ÷ 2 
@@ -214,9 +338,17 @@ end
 
 function covariancematrix(n::AbstractVector{<:Integer})
     N = length(n)
-    D = diagm(-2 * n .+ 1)
-    Z = zeros(N, N)
-    CovarianceMatrix([Z D; -D Z], N)
+    T = promote_type(Float64, eltype(n))
+    if !isconcretetype(T)
+        T = mapreduce(x -> promote_type(Float64, typeof(x)), promote_type, n; init=Float64)
+    end
+    Γ = zeros(T, 2N, 2N)
+    for (i, occupation) in enumerate(n)
+        value = one(T) - 2 * T(occupation)
+        Γ[i, N + i] = value
+        Γ[N + i, i] = -value
+    end
+    CovarianceMatrix(Γ, N)
 end
 #---------------------------------------------------------------------------------------------------
 """

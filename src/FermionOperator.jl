@@ -140,6 +140,11 @@ represents the operator literally written by the caller.
 """
 function fermion_operator(op::AbstractString, sites::AbstractVector{<:Integer},
         B::AbstractBasis; convention::Symbol=:left)
+    mat, inds = _fermion_term(op, sites, B, convention)
+    operator(mat, inds, B)
+end
+
+function _fermion_term(op, sites, B, convention)
     convention === :left || error("Only the :left convention is implemented.")
 
     # Spinless fermion ops are defined on a 2-state local Hilbert space
@@ -171,7 +176,7 @@ function fermion_operator(op::AbstractString, sites::AbstractVector{<:Integer},
     # Single-site diagonal / identity operators — no JW string.
     if op == "n" || op == "z" || op == "I"
         length(sites) == 1 || error("\"$op\" takes exactly one site (got $(length(sites))).")
-        return operator(fermion(op), [sites[1]], B)
+        return sparse(fermion(op)), Int[sites[1]]
     end
 
     # Single-site c† or c — store the endpoint and its left parity prefix.
@@ -179,24 +184,22 @@ function fermion_operator(op::AbstractString, sites::AbstractVector{<:Integer},
         c = op[1]
         c == '+' || c == '-' || error("Unsupported single-site operator \"$op\". Supported: \"n\", \"z\", \"I\", \"+\", \"-\".")
         length(sites) == 1 || error("\"$op\" takes exactly one site (got $(length(sites))).")
-        i = sites[1]
-        if i == 1
-            return operator(fermion(op), [1], B)
-        end
-        mat = _JWLocalMatrix(sparse(fermion(op)), Int(i), true)
-        return operator(mat, collect(1:i), B)
+        i = Int(sites[1])
+        endpoint = sparse(fermion(op))
+        mat = i == 1 ? endpoint : _JWLocalMatrix(endpoint, i, true)
+        return mat, collect(1:i)
     end
 
     length(op) == 2 || error("Only 1- or 2-character fermion operator strings are supported in this MVP (got \"$op\").")
     length(sites) == 2 || error("Two-fermion operators take exactly two sites.")
-    i, j = sites[1], sites[2]
+    i, j = Int(sites[1]), Int(sites[2])
 
     # Density-density "nn" — n_i and n_j commute and are diagonal, so order
     # of `sites` is irrelevant and no fermion sign is incurred.
     if op == "nn"
         i == j && error("\"nn\" on the same site reduces to \"n\" (n^2 = n). Use fermion_operator(\"n\", [i], B) instead.")
         lo, hi = minmax(i, j)
-        return operator(fermion("nn", 2), [lo, hi], B)
+        return fermion("nn", 2), [lo, hi]
     end
 
     if i == j
@@ -231,8 +234,8 @@ function fermion_operator(op::AbstractString, sites::AbstractVector{<:Integer},
     else
         fermion(op, 2)
     end
-    mat = span == 2 ? local_op : _JWLocalMatrix(local_op, Int(span), false)
-    operator(mat, collect(lo:hi), B)
+    mat = span == 2 ? local_op : _JWLocalMatrix(local_op, span, false)
+    mat, collect(lo:hi)
 end
 
 """
@@ -278,13 +281,18 @@ function trans_inv_fermion_operator(op::AbstractString,
     all(s -> 1 <= s <= L, support) ||
         error("Each entry of `support` must lie in 1:$L (got $support). " *
               "Out-of-range indices would be silently wrapped by mod1 into a wrong operator.")
-    # Seed `total` with the t=0 term so its inferred type is `Operator` rather
-    # than `Union{Nothing, Operator}` — keeps the return type stable for
-    # downstream Array / eigen / sparse! calls.
-    total = fermion_operator(op, mod1.(support, L), B; convention=convention)
-    for t in 1:L-1
+    mats = Vector{Union{SparseMatrixCSC{Float64, Int}, _JWLocalMatrix{Float64}}}(undef, L)
+    inds = Vector{Vector{Int}}(undef, L)
+    for t in 0:L-1
         sites = mod1.(support .+ t, L)
-        total = total + fermion_operator(op, sites, B; convention=convention)
+        mats[t+1], inds[t+1] = _fermion_term(op, sites, B, convention)
+    end
+    total = operator(mats, inds, B)
+    if 1 < length(total) < L
+        # Repeated addition discarded terms that canceled before the last shift.
+        canceled = findall(iszero, @view total.M[1:end-1])
+        deleteat!(total.M, canceled)
+        deleteat!(total.I, canceled)
     end
     total
 end
