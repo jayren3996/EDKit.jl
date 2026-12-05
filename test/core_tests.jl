@@ -220,3 +220,14 @@
         @test EDKit._cached_sparse(ops[end]) === nothing
     end
 end
+
+@testset "Gap statistics of degenerate and strided spectra" begin
+    for E in ([2.,2.,2.,4.,7.], Float32[1,1,1], view([6,0,1,0,3,0,3,0,3],1:2:9))
+        gaps = diff(sort(E))
+        r = [iszero(max(a,b)) ? NaN : Float64(min(a,b)/max(a,b)) for (a,b) in zip(gaps,Iterators.drop(gaps,1))]
+        @test isequal(gapratio(E; sorted=false), r)
+        defined = filter(!isnan, r)
+        observed = meangapratio(E; sorted=false)
+        @test isempty(defined) ? isnan(observed) : observed ≈ sum(defined)/length(defined)
+    end
+end

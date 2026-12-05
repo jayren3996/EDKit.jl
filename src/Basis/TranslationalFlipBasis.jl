@@ -15,7 +15,7 @@ struct TranslationFlipBasis{Ti, T} <: AbstractTranslationalParityBasis
     C::Vector{T}            # Momentum phase exp(-1im * 2π/L * K)
     P::Int                  # {±1}, parity
     A::Int                  # Length of unit cell
-    M::Int                  # MAX = base^length + 1
+    M::Ti                   # MAX = base^length + 1
     B::Ti                   # Base
 end
 #-------------------------------------------------------------------------------------------------------------------------
@@ -38,7 +38,7 @@ struct TranslationFlipJudge{TF, T <: Integer}
     L::Int64            # Length of translation
     B::T                # Base
     C::Vector{Float64}  # Normalization coefficients
-    MAX::Int            # Base^length + 1
+    MAX::T              # Base^length + 1
 end
 #-------------------------------------------------------------------------------------------------------------------------
 """
@@ -144,7 +144,7 @@ function TranslationFlipBasis(
     k = mod(-k, len)
     _check_index_capacity(dtype, base, L)
     base = convert(dtype, base)
-    MAX = base ^ L + 1
+    MAX = base ^ L + one(base)
     N2 = [2len/ sqrt(i) for i = 1:len]
     N1 = N2 ./ sqrt(2)
     g = (small_N || isnothing(N)) ? f : _charge_predicate(f, L*(base-1)÷2)

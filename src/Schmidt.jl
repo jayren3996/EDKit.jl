@@ -114,7 +114,6 @@ Returns:
 ent_spec(v::AbstractVector, sites::AbstractVector{<:Integer}, b::AbstractBasis) =
     svdvals(schmidt(v, sites, b))
 
-const _ProjectedProductBasis = Union{ProjectedBasis,SpinlessFermionBasis,SpinfulFermionBasis}
 ent_spec(v::AbstractVector, sites::AbstractVector{<:Integer}, b::_ProjectedProductBasis) =
     _schmidt_values(v, sites, b, true)
 
@@ -328,6 +327,23 @@ embeddings. The block retains its physical weight without renormalization.
 """
 function schmidt(v::AbstractVector, Ainds::AbstractVector{<:Integer}, b::AbstractBasis; B1=nothing, B2=nothing)
     _check_schmidt_input(v, Ainds, b)
+    if isnothing(B1) && isnothing(B2) && _is_contiguous_site_block(Ainds)
+        left, block, right = _schmidt_block_dims(b, Ainds)
+        M = zeros(promote_type(Int, eltype(v), eltype(b)), block, Base.checked_mul(left, right))
+        dgt, workspace = _orbit_workspace(b)
+        # A product label has digits [left | A | right]; the column keeps [left | right].
+        right_div, block_div = _radix_divisor(right), _radix_divisor(block)
+        for i in eachindex(v)
+            coeff = v[i]
+            iszero(coeff) && continue
+            _foreach_encoded(b, i, dgt, workspace) do state, amplitude
+                high, r = divrem(Int(state), right_div)
+                l, a = divrem(high, block_div)
+                M[a + 1, l * right + r + 1] += coeff * amplitude
+            end
+        end
+        return M
+    end
     _orbit_schmidt(v, Ainds, b, B1, B2)
 end
 
@@ -346,38 +362,50 @@ function _orbit_schmidt(v::AbstractVector, Ainds::AbstractVector{<:Integer}, b::
 end
 #-------------------------------------------------------------------------------------------------------------------------
 """
-Schmidt decomposition specialized to the full [`TensorBasis`](@ref).
+Schmidt decomposition for full uniform or mixed tensor-product bases.
 
 When the subsystem bases are the default tensor-product bases, this reshapes the
 state vector into the full product tensor and permutes axes into `(A, B)` order
 instead of iterating over product states. Custom `B1` or `B2` arguments keep the
 generic onsite assembly path.
 """
-function schmidt(v::AbstractVector, Ainds::AbstractVector{<:Integer}, b::TensorBasis; B1=nothing, B2=nothing)
+function schmidt(v::AbstractVector, Ainds::AbstractVector{<:Integer}, b::Union{TensorBasis,MixedTensorBasis}; B1=nothing, B2=nothing)
     _check_schmidt_input(v, Ainds, b)
     if !isnothing(B1) || !isnothing(B2)
         return _orbit_schmidt(v, Ainds, b, B1, B2)
     end
 
     L = length(b)
-    base = b.B
+    # MixedTensorBasis previously used the general projection accumulator.
+    if b isa MixedTensorBasis
+        T = promote_type(eltype(v), eltype(b))
+        eltype(v) === T || (v = collect(T, v))
+    end
     if _is_contiguous_site_block(Ainds)
-        nA = length(Ainds)
-        firstA = isempty(Ainds) ? 1 : first(Ainds)
-        lastA = isempty(Ainds) ? 0 : last(Ainds)
-        nright = L - lastA
-        nleft = firstA - 1
-        iszero(nleft) && return permutedims(reshape(v, base^nright, base^nA))
-        iszero(nright) && return reshape(copy(v), base^nA, base^nleft)
-        tensor = reshape(v, base^nright, base^nA, base^nleft)
-        return reshape(permutedims(tensor, (2, 1, 3)), base^nA, base^(L - nA))
+        left, block, right = _schmidt_block_dims(b, Ainds)
+        isone(left) && return permutedims(reshape(v, right, block))
+        isone(right) && return reshape(copy(v), block, left)
+        tensor = reshape(v, right, block, left)
+        return reshape(permutedims(tensor, (2, 1, 3)), block, left * right)
     end
 
     Binds = [i for i in 1:L if !in(i, Ainds)]
     site_to_dim(site) = L - site + 1
     perm = vcat(site_to_dim.(reverse(Ainds)), site_to_dim.(reverse(Binds)))
-    tensor = reshape(v, ntuple(_ -> base, L))
-    reshape(permutedims(tensor, perm), base^length(Ainds), base^length(Binds))
+    dims = b isa TensorBasis ? ntuple(_ -> b.B, L) : Tuple(Iterators.reverse(b.B))
+    tensor = reshape(v, dims)
+    reshape(permutedims(tensor, perm), _cut_dimension(b, Ainds), _cut_dimension(b, Binds))
+end
+
+_cut_dimension(b::TensorBasis, sites) = b.B^length(sites)
+_cut_dimension(b::AbstractBasis, sites) = b.B isa Integer ? _full_dimension(b.B, length(sites)) :
+    prod(i -> b.B[i], sites; init=1)
+
+function _schmidt_block_dims(b, sites)
+    first_site = isempty(sites) ? 1 : first(sites)
+    last_site = isempty(sites) ? 0 : last(sites)
+    (_cut_dimension(b, 1:first_site-1), _cut_dimension(b, sites),
+     _cut_dimension(b, last_site+1:length(b)))
 end
 
 function _is_contiguous_site_block(Ainds::AbstractVector{<:Integer})

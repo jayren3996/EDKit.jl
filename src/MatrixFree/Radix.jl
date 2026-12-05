@@ -11,14 +11,6 @@ struct _RadixDigit{D}
     dimension::Int
 end
 
-# Julia's precomputed divisors preserve exact quotient and remainder values.
-# Keep ordinary division available for index types without this optimization.
-_radix_divisor(n::Integer) = n
-if isdefined(Base, :BitInteger) && isdefined(Base, :MultiplicativeInverses) &&
-        isdefined(Base.MultiplicativeInverses, :multiplicativeinverse)
-    _radix_divisor(n::Base.BitInteger) = Base.MultiplicativeInverses.multiplicativeinverse(n)
-end
-
 struct _RadixTerm{T<:Integer,V,D}
     sites::Vector{_RadixDigit{D}}
     starts::Vector{Int}

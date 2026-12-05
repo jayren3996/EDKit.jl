@@ -448,6 +448,14 @@ end
 end
 
 #-------------------------------------------------------------------------------------------------------------------------
+# Julia's precomputed divisors preserve exact quotient and remainder values.
+# Keep ordinary division available for index types without this optimization.
+_radix_divisor(n::Integer) = n
+if isdefined(Base, :BitInteger) && isdefined(Base, :MultiplicativeInverses) &&
+        isdefined(Base.MultiplicativeInverses, :multiplicativeinverse)
+    _radix_divisor(n::Base.BitInteger) = Base.MultiplicativeInverses.multiplicativeinverse(n)
+end
+
 # Integer-state helpers for orbit search (avoid circshift!/reverse! on digit arrays)
 #-------------------------------------------------------------------------------------------------------------------------
 """
@@ -471,6 +479,9 @@ Integer equivalent of reversing the digit order (parity/reflection).
 Operates on a 0-based integer state.
 """
 @inline function _int_reverse(state::T, L::Int, base::T) where T <: Integer
+    if T <: Base.BitInteger && base == 2
+        return bitreverse(state) >>> (8sizeof(T) - L)
+    end
     r = zero(T)
     v = state
     @inbounds for _ in 1:L
@@ -611,6 +622,6 @@ function _run_selectindexnorm(judge, L::Integer, N, base, alloc::Integer, thread
     elseif threaded
         selectindexnorm_threaded(judge, L, base=base, alloc=alloc)
     else
-        selectindexnorm(judge, L, 1:base^L, base=base, alloc=alloc)
+        selectindexnorm(judge, L, one(base):base^L, base=base, alloc=alloc)
     end
 end

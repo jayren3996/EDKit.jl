@@ -279,3 +279,32 @@ end
         end
     end
 end
+
+@testset "Schmidt coordinates for encoded and mixed-radix states" begin
+    for b in (basis(L=6, N=3, k=1), TranslationParityBasis(L=6,N=3,p=-1),
+              TranslationalBasis(L=5,base=3,N=4,k=1))
+        x = random_state(b)
+        full = TensorBasis(L=length(b), base=b.B)
+        v = sector_embedding(b) * x
+        for cut in (Int[], [1], 2:3, length(b)-1:length(b), collect(1:length(b)))
+            expected = EDKit.schmidt(v, cut, full)
+            @test EDKit.schmidt(x, cut, b) ≈ expected
+            @test rdm(x, cut, b) ≈ expected * expected'
+        end
+    end
+
+    b = MixedTensorBasis(dims=[2,1,3,2])
+    x = Int8.(1:12)
+    for cut in (Int[], [1], [2], 2:3, [4], [4,1], collect(1:4))
+        M = EDKit.schmidt(x, cut, b)
+        other = setdiff(1:4, cut)
+        dims = b.B
+        ref = zeros(Int, prod(dims[cut]), prod(dims[other]))
+        for i in eachindex(x)
+            digits = EDKit.change!(similar(b.dgt), i; base=dims)
+            ref[index(digits[cut];base=dims[cut]), index(digits[other];base=dims[other])] = x[i]
+        end
+        @test M == ref
+        @test eltype(M) == Int
+    end
+end

@@ -14,14 +14,13 @@ The input should already be sorted in ascending order.
 """
 function gapratio(E::AbstractVector{<:Real}; sorted::Bool=true)
     Es = sorted ? E : sort(E)
-    dE = diff(Es)
-    length(dE) < 2 && return Float64[]
-    r = zeros(length(dE)-1)
-    for i in eachindex(r)
-        lo, hi = minmax(dE[i], dE[i+1])
-        r[i] = iszero(hi) ? NaN : lo / hi   # 0/0 (full degeneracy) is undefined, not 1
-    end
-    r
+    Float64[_gap_ratio(Es, i) for i in _gap_indices(Es)]
+end
+
+_gap_indices(E) = firstindex(E):lastindex(E)-2
+@inline function _gap_ratio(E, i)
+    @inbounds lo, hi = minmax(E[i+1] - E[i], E[i+2] - E[i+1])
+    iszero(hi) ? NaN : Float64(lo / hi)
 end
 
 """
@@ -29,11 +28,19 @@ end
 
 Return the mean adjacent-gap ratio of a sorted spectrum `E`.
 
-This is a convenience wrapper around [`gapratio`](@ref).
+Only defined adjacent-gap ratios contribute to the mean.
 """
 function meangapratio(E::AbstractVector{<:Real}; sorted::Bool=true)
-    r = filter(!isnan, gapratio(E; sorted))
-    isempty(r) ? NaN : sum(r) / length(r)
+    Es = sorted ? E : sort(E)
+    length(Es) < 3 && return NaN
+    # Reduce in blocks without storing the ratios. Pairwise addition avoids
+    # a long serial sum for large spectra.
+    combine(a, b) = (a[1] + b[1], a[2] + b[2])
+    total, count = mapreduce(combine, _gap_indices(Es)) do i
+        r = _gap_ratio(Es, i)
+        isnan(r) ? (0.0, 0) : (r, 1)
+    end
+    iszero(count) ? NaN : total / count
 end
 
 #-------------------------------------------------------------------------------------------------------------------------

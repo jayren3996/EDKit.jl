@@ -17,7 +17,7 @@ struct ParityFlipBasis{Ti <: Integer} <: AbstractPermuteBasis
     R::Vector{Float64}    # Normalization
     P::Int                # {±1}, parity
     Z::Int                # {±1}, spin-flip parity
-    M::Int                # base^length + 1
+    M::Ti                 # base^length + 1
     B::Ti                 # Base
 end
 #-------------------------------------------------------------------------------------------------------------------------
@@ -31,7 +31,7 @@ struct ParityFlipJudge{TF, T}
     P::Int64              # Parity
     Z::Int64              # Spin-flip parity
     B::T                  # Base
-    MAX::Int              # base^length + 1
+    MAX::T                # base^length + 1
     C::Vector{Float64}    # [2, 2sqrt(2), 0, 4]
 end
 #-------------------------------------------------------------------------------------------------------------------------
@@ -97,7 +97,7 @@ function ParityFlipBasis(
     @assert isnothing(N) || isequal(2N, L*(base-1)) "N = $N not compatible."
     _check_index_capacity(dtype, base, L)
     base = convert(dtype, base)
-    MAX = base ^ L + 1
+    MAX = base ^ L + one(base)
     C = [2.0, 2*sqrt(2), 0.0, 4.0]
     g = (small_N || isnothing(N)) ? f : _charge_predicate(f, L*(base-1) - N)
     judge = ParityFlipJudge(g, p, z, base, MAX, C)

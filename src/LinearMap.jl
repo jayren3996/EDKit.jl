@@ -40,7 +40,7 @@ _orbit_workspace(b::AbelianBasis) =
 # do not provide an orbit iterator. Built-in state bases avoid this scan.
 _orbit_workspace(b::AbstractBasis) = (similar(b.dgt), similar(b.dgt))
 
-function _foreach_orbit(f, b::AbstractBasis, i, dgt, lookup_dgt)
+function _foreach_orbit(f::F, b::AbstractBasis, i, dgt, lookup_dgt) where {F}
     workspace = _projection_workspace(b)
     for j in 1:_full_dimension(b.B, length(b))
         change!(dgt, j; base=b.B)
@@ -51,60 +51,80 @@ function _foreach_orbit(f, b::AbstractBasis, i, dgt, lookup_dgt)
     nothing
 end
 
-@inline function _foreach_orbit(f, b::AbstractOnsiteBasis, i, dgt, ::Nothing)
+@inline function _foreach_orbit(f::F, b::AbstractOnsiteBasis, i, dgt, ::Nothing) where {F}
     change!(b, i, dgt)
     f(dgt, 1)
     nothing
 end
 
-@inline function _orbit_member(f, dgt, seen, state, base, amplitude)
+const _ProjectedProductBasis = Union{ProjectedBasis,SpinlessFermionBasis,SpinfulFermionBasis}
+const _ProductStateBasis = Union{TensorBasis,MixedTensorBasis,_ProjectedProductBasis}
+
+# Integer-coordinate consumers skip decoding packed orbits. Digit-based orbit
+# iterators (including user-defined ones) can still call the visitor normally.
+struct _EncodedOrbit{F,B}
+    visit::F
+    base::B
+end
+(v::_EncodedOrbit)(digits, amplitude) = v.visit(index(digits; base=v.base) - 1, amplitude)
+
+_foreach_encoded(f::F, b, i, dgt, workspace) where {F} =
+    _foreach_orbit(_EncodedOrbit(f, b.B), b, i, dgt, workspace)
+_foreach_encoded(f::F, b::_ProductStateBasis, i, dgt, workspace) where {F} = f(content(b, i) - 1, 1)
+
+@inline _orbit_member(f::_EncodedOrbit, dgt, ::Nothing, state, base, amplitude) =
+    f.visit(state, amplitude)
+
+@inline function _orbit_member(f::F, dgt, seen, state, base, amplitude) where {F}
     state in seen && return nothing
     push!(seen, state)
     _orbit_member(f, dgt, nothing, state, base, amplitude)
 end
 
-@inline function _orbit_member(f, dgt, ::Nothing, state, base, amplitude)
+@inline function _orbit_member(f::F, dgt, ::Nothing, state, base, amplitude) where {F}
     change!(dgt, state + one(state); base)
     f(dgt, amplitude)
     nothing
 end
 
-_advance_orbit_translation(state, step, complement, mask, ::Val{true}) =
-    ((state >> step) | (state << complement)) & mask
-
-_advance_orbit_translation(state, pow_shift, base_shift, mask, ::Val{false}) =
-    _int_translate(state, pow_shift, base_shift)
-
-_translation_wrap_sign(::TranslationOrbitBasis, state) = 1
+_translation_wrap_sign(::Union{TranslationOrbitBasis,AbelianBasis}, state) = 1
 _translation_wrap_sign(b::TranslationalFermionBasis, state) =
     b.evenN && isodd(state) ? -1 : 1
 
-function _translation_orbit(f, b::TranslationOrbitBasis, initial, dgt, seen, amplitude)
-    state = initial
+function _translation_orbit(f::F, b::TranslationOrbitBasis, initial, dgt, seen, amplitude) where {F}
+    _translation_orbit(f, b, initial, dgt, seen, amplitude, b.A, b.C)
+end
+
+function _translation_orbit(f::F, b, initial, dgt, seen, amplitude, step, phases) where {F}
     base = b.B
-    step = b.A
     complement = length(b) - step
     if base == 2
-        advance = (step, complement, (one(base) << length(b)) - one(base), Val(true))
-    else
-        advance = (base^complement, base^step, zero(base), Val(false))
+        mask = (one(base) << length(b)) - one(base)
+        advance = s -> ((s >> step) | (s << complement)) & mask
+        return _cycle_orbit(f, b, initial, dgt, seen, amplitude, phases, advance)
     end
-    for j in 1:ncycle(b)
-        _orbit_member(f, dgt, seen, state, base, amplitude * b.C[j])
+    high, low = base^complement, base^step
+    _cycle_orbit(f, b, initial, dgt, seen, amplitude, phases, s -> _int_translate(s, high, low))
+end
+
+function _cycle_orbit(f::F, b, initial, dgt, seen, amplitude, phases, advance::A) where {F,A}
+    state = initial
+    for phase_value in phases
+        _orbit_member(f, dgt, seen, state, b.B, amplitude * phase_value)
         amplitude *= _translation_wrap_sign(b, state)
-        state = _advance_orbit_translation(state, advance...)
+        state = advance(state)
         state == initial && break
     end
     nothing
 end
 
-function _foreach_orbit(f, b::PureTranslationOrbitBasis, i, dgt, ::Nothing)
+function _foreach_orbit(f::F, b::PureTranslationOrbitBasis, i, dgt, ::Nothing) where {F}
     state = content(b, i) - one(b.B)
     amplitude = norm(b, i) / order(b)
     _translation_orbit(f, b, state, dgt, nothing, amplitude)
 end
 
-function _foreach_orbit(f, b::CombinedTranslationOrbitBasis, i, dgt, seen)
+function _foreach_orbit(f::F, b::CombinedTranslationOrbitBasis, i, dgt, seen) where {F}
     empty!(seen)
     state = content(b, i) - one(b.B)
     amplitude = norm(b, i) / order(b)
@@ -115,7 +135,7 @@ end
 _secondary_orbit_state(b::TranslationParityBasis, state) = _int_reverse(state, length(b), b.B)
 _secondary_orbit_state(b::TranslationFlipBasis, state) = _int_spinflip(state, b.B^length(b) - one(b.B))
 
-function _foreach_orbit(f, b::DiscreteOrbitBasis, i, dgt, seen)
+function _foreach_orbit(f::F, b::DiscreteOrbitBasis, i, dgt, seen) where {F}
     empty!(seen)
     state = content(b, i) - one(b.B)
     amplitude = norm(b, i) / order(b)
@@ -123,17 +143,17 @@ function _foreach_orbit(f, b::DiscreteOrbitBasis, i, dgt, seen)
     _discrete_orbit(f, b, state, dgt, seen, amplitude)
 end
 
-function _discrete_orbit(f, b::ParityBasis, state, dgt, seen, amplitude)
+function _discrete_orbit(f::F, b::ParityBasis, state, dgt, seen, amplitude) where {F}
     reflected = _int_reverse(state, length(b), b.B)
     _orbit_member(f, dgt, seen, reflected, b.B, b.P * amplitude)
 end
 
-function _discrete_orbit(f, b::FlipBasis, state, dgt, seen, amplitude)
+function _discrete_orbit(f::F, b::FlipBasis, state, dgt, seen, amplitude) where {F}
     inverted = _int_spinflip(state, b.B^length(b) - one(b.B))
     _orbit_member(f, dgt, seen, inverted, b.B, b.P * amplitude)
 end
 
-function _discrete_orbit(f, b::ParityFlipBasis, state, dgt, seen, amplitude)
+function _discrete_orbit(f::F, b::ParityFlipBasis, state, dgt, seen, amplitude) where {F}
     maxstate = b.B^length(b) - one(b.B)
     reflected = _int_reverse(state, length(b), b.B)
     _orbit_member(f, dgt, seen, reflected, b.B, b.P * amplitude)
@@ -141,12 +161,17 @@ function _discrete_orbit(f, b::ParityFlipBasis, state, dgt, seen, amplitude)
     _orbit_member(f, dgt, seen, _int_spinflip(reflected, maxstate), b.B, b.P * b.Z * amplitude)
 end
 
-function _foreach_orbit(f, b::AbelianBasis, i, dgt, workspace)
+function _foreach_orbit(f::F, b::AbelianBasis, i, dgt, workspace) where {F}
     seen, g, tmp = workspace
-    empty!(seen)
-    init!(g)
     amplitude = norm(b, i) / order(b)
     L = length(b)
+    rotation = _pure_rotation(g)
+    if rotation >= 0
+        initial = content(b, i) - one(b.B)
+        return _translation_orbit(f, b, initial, dgt, nothing, amplitude, rotation, g.c[1])
+    end
+    empty!(seen)
+    init!(g)
     if b.B == 2 && L <= 62 && _has_all_benes(g)
         state = UInt64(content(b, i) - 1)
         _orbit_member(f, dgt, seen, state, b.B, amplitude)
@@ -201,19 +226,43 @@ Construct the sparse isometric embedding from coordinates in `B` to the full
 tensor-product basis. The columns contain normalized physical amplitudes.
 """
 function basis_embedding(B::AbstractBasis)
-    full_dim = _full_dimension(B.B, length(B))
+    _product_embedding(B, nothing, (_full_dimension(B.B, length(B)), size(B, 1)), float(eltype(B)))
+end
+
+_product_row(::Union{Nothing,TensorBasis,MixedTensorBasis}, state) = state + 1
+_product_row(b::_ProjectedProductBasis, state) = binary_search(b.I, state + 1)
+
+function _foreach_product_overlap(f::F, target, source, col, orbit_workspace) where {F}
+    dgt, workspace = orbit_workspace
+    _foreach_encoded(source, col, dgt, workspace) do state, amplitude
+        row = _product_row(target, state)
+        iszero(row) || f(row, amplitude)
+    end
+end
+
+function _product_embedding(B, target, dims, ::Type{T}) where T
+    m, n = dims
+    colptr = Vector{Int}(undef, n + 1)
     rows = Int[]
-    cols = Int[]
-    vals = float(eltype(B))[]
-    dgt, workspace = _orbit_workspace(B)
-    for col in 1:size(B, 1)
-        _foreach_orbit(B, col, dgt, workspace) do q, amplitude
-            push!(rows, index(q; base=B.B))
-            push!(cols, col)
-            push!(vals, amplitude)
+    vals = T[]
+    entries = Tuple{Int,T}[]
+    workspace = _orbit_workspace(B)
+    for col in 1:n
+        colptr[col] = length(rows) + 1
+        empty!(entries)
+        _foreach_product_overlap(target, B, col, workspace) do row, amplitude
+            push!(entries, (row, amplitude))
+        end
+        # Each distinct orbit member occurs once. CSC requires sorted rows
+        # within a column, but no scratch array indexed by the full space.
+        sort!(entries; by=first, alg=QuickSort)
+        for (row, value) in entries
+            push!(rows, row)
+            push!(vals, value)
         end
     end
-    sparse(rows, cols, vals, full_dim, size(B, 1))
+    colptr[end] = length(rows) + 1
+    SparseMatrixCSC(m, n, colptr, rows, vals)
 end
 
 #-----------------------------------------------------------------------------------------------------
@@ -258,7 +307,11 @@ copy(b::DoubleBasis) = DoubleBasis(deepcopy(b.B1), deepcopy(b.B2))
 _overlap_workspace(B::DoubleBasis) =
     (_orbit_workspace(B.B2), similar(B.B1.dgt), _projection_workspace(B.B1))
 
-function _foreach_overlap_column(f, B::DoubleBasis, col, workspace)
+_overlap_workspace(B::DoubleBasis{<:_ProductStateBasis}) = _orbit_workspace(B.B2)
+_foreach_overlap_column(f::F, B::DoubleBasis{<:_ProductStateBasis}, col, workspace) where {F} =
+    _foreach_product_overlap(f, B.B1, B.B2, col, workspace)
+
+function _foreach_overlap_column(f::F, B::DoubleBasis, col, workspace) where {F}
     (dgt, orbit_workspace), target_dgt, project_workspace = workspace
     _foreach_orbit(B.B2, col, dgt, orbit_workspace) do q, amplitude
         copyto!(target_dgt, q)
@@ -327,3 +380,6 @@ function symmetrizer(B::DoubleBasis)
     sizehint!(nzval, length(nzval))
     SparseMatrixCSC(m, n, colptr, rowval, nzval)
 end
+
+symmetrizer(B::DoubleBasis{<:_ProductStateBasis}) =
+    _product_embedding(B.B2, B.B1, size(B), float(eltype(B)))

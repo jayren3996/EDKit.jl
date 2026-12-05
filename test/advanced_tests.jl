@@ -365,3 +365,26 @@
         @test size(dep_sol, 1) == 2
     end
 end
+
+@testset "Orbit columns in product coordinates" begin
+    for base in (2, 3), k in (0, 1)
+        b = basis(L=6, base=base, N=3*(base-1), k=k, a=2)
+        E = sector_embedding(b)
+        full = TensorBasis(L=6, base=base)
+        selected = ProjectedBasis(L=6, base=base, f=d -> iszero(first(d)))
+        x = random_state(b)
+        for (target, ref) in ((full, E), (selected, E[selected.I, :]))
+            overlap = DoubleBasis(target, b)
+            S = symmetrizer(overlap)
+            @test Matrix(S) ≈ ref
+            @test overlap(x) ≈ ref*x
+            @test all(col -> issorted(view(rowvals(S), nzrange(S, col))), axes(S, 2))
+        end
+    end
+    dilute = ProjectedBasis(L=22, N=1, threaded=false)
+    E = EDKit.basis_embedding(dilute)
+    @test size(E) == (2^22, 22)
+    @test rowvals(E) == dilute.I
+    @test all(isone, nonzeros(E))
+    @test (@allocated EDKit.basis_embedding(dilute)) < 128_000
+end

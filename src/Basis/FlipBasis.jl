@@ -16,7 +16,7 @@ struct FlipBasis{Ti <: Integer} <: AbstractPermuteBasis
     I::Vector{Ti}         # Representing states
     R::Vector{Float64}    # Normalization
     P::Int                # {±1}, parity
-    M::Int                # base^length + 1
+    M::Ti                 # base^length + 1
     B::Ti                 # Base
 end
 #-------------------------------------------------------------------------------------------------------------------------
@@ -29,7 +29,7 @@ struct FlipJudge{TF, T}
     F::TF               # Projective selection
     P::Int64            # Parity
     B::T                # Base
-    MAX::Int            # base^length + 1
+    MAX::T              # base^length + 1
     C::Float64          # Value sqrt(2)
 end
 #-------------------------------------------------------------------------------------------------------------------------
@@ -79,7 +79,7 @@ function FlipBasis(
     @assert isnothing(N) || isequal(2N, L*(base-1)) "N = $N not compatible."
     _check_index_capacity(dtype, base, L)
     base = convert(dtype, base)
-    MAX = base ^ L + 1
+    MAX = base ^ L + one(base)
     g = (small_N || isnothing(N)) ? f : _charge_predicate(f, L*(base-1) - N)
     judge = FlipJudge(g, p, base, MAX, sqrt(2))
     I, R = _run_selectindexnorm(judge, L, N, base, alloc, threaded, small_N)

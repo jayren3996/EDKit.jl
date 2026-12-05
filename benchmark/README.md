@@ -40,3 +40,9 @@ julia --project=. --threads=1 benchmark/matrixfree_evolution.jl
 Record Julia version, thread count, exact command, and representative output in
 any benchmark note or PR description. Do not claim a speedup without before and
 after measurements from the same machine and Julia session shape.
+
+To measure fixed-charge construction, sparse embeddings, symmetry projections,
+Schmidt matrices, reduced density matrices and level-spacing statistics, run
+`julia --project=. -t1 benchmark/shared_primitives.jl`. The script prints
+warmed median times and allocations and can be run against another checkout
+by changing `--project`.

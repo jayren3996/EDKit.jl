@@ -220,7 +220,6 @@ end
 function _fill_sector_lookup!(lookup, sources, basis, group_order, members)
     dgt, workspace = _orbit_workspace(basis)
     bra_index = _sector_bra_index(lookup.bra)
-    base = UInt(basis.B)
     pos = Ref(0)
     valid = Ref(true)
     representatives = sources isa _SectorRepresentatives
@@ -231,13 +230,13 @@ function _fill_sector_lookup!(lookup, sources, basis, group_order, members)
         else
             sources.starts[col] = pos[] + 1
         end
-        _foreach_orbit(basis, col, dgt, workspace) do digits, ket
+        _foreach_encoded(basis, col, dgt, workspace) do code, ket
             valid[] || return
             if pos[] == members
                 valid[] = false
                 return
             end
-            state = index(digits; base) - one(UInt)
+            state = UInt(code)
             pos[] += 1
             slot = _sector_insert_index!(lookup.states, state)
             if iszero(slot) || !iszero(lookup.rows[slot])

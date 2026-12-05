@@ -43,6 +43,9 @@ breaking changes; see each entry below.
   (`parityflip-2`).
 
 ### Fixed
+- The dedicated spin-flip bases use the requested index width for the complement
+  label. Serial basis enumeration preserves narrow index types, and
+  unfiltered `ProjectedBasis(L=...)` returns the full product-state list.
 - `timeevolve` prepares the matrix-free action of a local Hamiltonian once per
   evolution. `matrixfree(H)` exposes the same action for repeated products and
   other iterative solvers.
@@ -106,6 +109,13 @@ breaking changes; see each entry below.
   always fully resolved on every accepted interval (`te-1`).
 
 ### Performance
+- Binary reflection and fixed-charge enumeration use bit operations. Sparse
+  basis embeddings write sorted orbit columns directly, with scratch space
+  independent of the number of full-space rows.
+- Contiguous Schmidt cuts use encoded orbit coordinates. Mixed tensor-product
+  states also support the reshape/permutation path for ordered or scattered cuts.
+- Mean adjacent-gap statistics stream over the spectrum without allocating
+  intermediate spacing or ratio vectors for sorted input.
 - `ParityBasis`, `FlipBasis`, `ParityFlipBasis` now have a real (`Float64`)
   element type, making their `index` type-stable and letting real Hamiltonians
   assemble as real matrices instead of `ComplexF64` (`parityflip-1`).

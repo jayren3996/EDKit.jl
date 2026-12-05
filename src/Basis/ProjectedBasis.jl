@@ -37,7 +37,7 @@ copy(b::ProjectedBasis) = ProjectedBasis(deepcopy(b.dgt), b.I, b.B)
 @inline function _gosper_next(state::Integer)
     low = state & -state
     carry = state + low
-    return (((carry ⊻ state) >> 2) ÷ low) | carry
+    return ((carry ⊻ state) >> (trailing_zeros(low) + 2)) | carry
 end
 
 function _binary_fixed_weight_indices(::Type{T}, L::Integer, n::Integer) where T <: Integer
@@ -48,11 +48,9 @@ function _binary_fixed_weight_indices(::Type{T}, L::Integer, n::Integer) where T
         return T[(one(T) << L)]
     end
     state = (one(T) << n) - one(T)
-    limit = one(T) << L
-    out = T[]
-    sizehint!(out, binomial(L, n))
-    while state < limit
-        push!(out, state + one(T))
+    out = Vector{T}(undef, binomial(L, n))
+    for i in eachindex(out)
+        @inbounds out[i] = state + one(T)
         state = _gosper_next(state)
     end
     out
@@ -242,13 +240,17 @@ function ProjectedBasis(dtype::DataType=Int64;
 )
     _check_index_capacity(dtype, base, L)
     base = convert(dtype, base)
-    I = if isnothing(N)
-        threaded ? selectindex_threaded(f, L, base=base, alloc=alloc) : selectindex(f, L, 1:base^L, base=base, alloc=alloc)
-    elseif small_N
-        selectindex_N(f, L, N, base=base)
-    else
-        g = _charge_predicate(f, L*(base-1) - N)
-        threaded ? selectindex_threaded(g, L, base=base, alloc=alloc) : selectindex(g, L, 1:base^L, base=base, alloc=alloc)
-    end
+    I = _product_indices(f, L, N, base, alloc, threaded, small_N)
     ProjectedBasis(zeros(dtype, L), I, base)
+end
+
+# N uses the spin convention: the digit sum is L*(base-1) - N.
+function _product_indices(f, L, N, base, alloc, threaded, small_N)
+    if !isnothing(N) && small_N
+        return selectindex_N(f, L, N; base, alloc)
+    end
+    labels = one(base):base^L
+    pred = isnothing(N) ? f : _charge_predicate(f, L * (base - 1) - N)
+    isnothing(pred) && return collect(labels)
+    threaded ? selectindex_threaded(pred, L; base, alloc) : selectindex(pred, L, labels; base, alloc)
 end

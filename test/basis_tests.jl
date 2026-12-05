@@ -187,3 +187,39 @@ end
     @test_throws ErrorException SpinlessFermionBasis(Int8; L=7, N=1)
     @test length(SpinlessFermionBasis(Int128; L=67, N=1).I) == 67
 end
+
+@testset "Packed reflection and typed flip sectors" begin
+    for T in (Int8, UInt8, Int32, UInt64, Int128, BigInt)
+        L = T === BigInt ? 96 : min(96, 8sizeof(T) - 2)
+        state = one(T) << (L - 2) | T(3)
+        @test EDKit._int_reverse(state, L, T(2)) == ((T(3) << (L - 2)) | T(2))
+        @test EDKit._int_reverse(zero(T), 0, T(2)) == zero(T)
+        @test EDKit._int_reverse(T(5), 3, T(3)) == T(21)
+        @test EDKit._binary_fixed_weight_indices(T, 6, 2) ==
+              T[i+1 for i in 0:63 if count_ones(i) == 2]
+    end
+
+    for threaded in (false, true), small_N in (false, true)
+        labels = collect(Int32(1):Int32(64))
+        @test ProjectedBasis(Int32; L=6, threaded, small_N).I == labels
+        @test SpinlessFermionBasis(Int32; L=6, threaded, small_N).I == labels
+    end
+    for build in (T -> ParityFlipBasis(T; L=6, p=1, z=-1, threaded=false),
+                  T -> ProjectedBasis(T; L=6, f=d -> isodd(sum(d)), threaded=false),
+                  T -> SpinlessFermionBasis(T; L=6, N=2, small_N=false, threaded=false))
+        narrow = build(Int32)
+        @test narrow.I isa Vector{Int32}
+        @test narrow.I == build(Int).I
+    end
+
+    for build in (T -> FlipBasis(T; L=6, N=3, p=-1),
+                  T -> ParityFlipBasis(T; L=6, N=3, p=1, z=-1),
+                  T -> TranslationFlipBasis(T; L=6, N=3, k=1, p=-1))
+        expected = EDKit.basis_embedding(build(Int))
+        for T in (Int32, Int128, UInt64)
+            b = build(T)
+            @test b.M === T(65)
+            @test EDKit.basis_embedding(copy(b)) ≈ expected
+        end
+    end
+end

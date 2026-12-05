@@ -62,35 +62,10 @@ function SpinlessFermionBasis(dtype::DataType=Int64;
             error("Every entry of N must lie in 0:$L (got $N).")
     end
 
-    I = if isnothing(N)
-        _fermion_select(dtype, L, nothing, f, base, alloc, threaded, small_N)
-    elseif N isa AbstractVector
-        sectors = sort!(unique(N))
-        parts = [_fermion_select(dtype, L, n, f, base, alloc, threaded, small_N) for n in sectors]
-        sort!(vcat(parts...))
-    else
-        _fermion_select(dtype, L, N, f, base, alloc, threaded, small_N)
-    end
+    # A fermion number counts occupied modes, the complement of the spin label.
+    indices(n) = _product_indices(f, L, isnothing(n) ? nothing : L - n, base, alloc, threaded, small_N)
+    I = N isa AbstractVector ? sort!(vcat(indices.(sort!(unique(N)))...)) : indices(N)
     SpinlessFermionBasis(zeros(dtype, L), I, base)
-end
-
-function _fermion_select(dtype, L, N, f, base, alloc, threaded, small_N)
-    # `selectindex`/`selectindex_threaded` call `f(dgt)` unconditionally, so when
-    # no extra predicate is supplied we substitute a trivial true filter.
-    f_full = isnothing(f) ? (_ -> true) : f
-    if isnothing(N)
-        threaded ? selectindex_threaded(f_full, L, base=base, alloc=alloc) :
-                   selectindex(f_full, L, 1:base^L, base=base, alloc=alloc)
-    elseif small_N
-        # `selectindex_N(_, L, M)` returns indices with Hamming weight `L - M`
-        # (matches ProjectedBasis's spin convention where `N` counts `dgt=0`
-        # entries). For fermions `N` counts `dgt=1` entries, so pass `L - N`.
-        selectindex_N(f, L, L - N, base=base)
-    else
-        g = _charge_predicate(f, N)
-        threaded ? selectindex_threaded(g, L, base=base, alloc=alloc) :
-                   selectindex(g, L, 1:base^L, base=base, alloc=alloc)
-    end
 end
 
 copy(b::SpinlessFermionBasis) = SpinlessFermionBasis(deepcopy(b.dgt), b.I, b.B)
