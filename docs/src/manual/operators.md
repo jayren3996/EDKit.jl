@@ -67,6 +67,9 @@ spin((1.0, "xx"), (1.0, "yy"), (0.3, "zz"))
 For spin-1/2 systems, uppercase Pauli-style labels like `"X"` and `"Z"` are supported, along with lowercase operator strings such as `"x"`, `"y"`, `"z"`, `"+"`, `"-"`, and `"1"`.
 
 Multi-site strings are interpreted as Kronecker products in the written order.
+Strings with an even number of `y` or `Y` factors produce real matrices.
+A complex sector phase or coupling still promotes the assembled operator to a
+complex type.
 
 ## Acting With Operators
 
@@ -82,7 +85,9 @@ psi = normalize(randn(ComplexF64, 2^L))
 Hpsi = H * psi
 ```
 
-If you want threaded multiplication, use `mul(H, psi)`.
+Use `mul(H, psi)` for threaded multiplication. With a preallocated vector or
+matrix, `mul!(target, H, input)` overwrites the destination with the action.
+Use `mul!(target, H, input, 1, 1)` to add the result to the existing contents.
 
 ## Converting To Matrices
 
@@ -91,6 +96,17 @@ Use dense matrices when exact diagonalization is affordable:
 ```julia
 Hdense = Array(H)
 vals = eigvals(Hermitian(Hdense))
+```
+
+`Hermitian(H)`, `eigen(H)`, and `eigvals(H)` also construct the full dense
+matrix. For a large Hermitian operator, use a matrix-free eigensolver to
+compute a few eigenpairs and check their residuals in the original basis:
+
+```julia
+using KrylovKit
+
+vals, vecs, info = eigsolve(ψ -> H * ψ, psi, 3, :SR; ishermitian=true)
+residuals = [norm(H * v - λ * v) for (λ, v) in zip(vals, vecs)]
 ```
 
 Use sparse matrices when you need explicit sparse storage or want to call sparse linear algebra routines:
@@ -142,33 +158,67 @@ h2 = spin((1.0, "xx"), (1.0, "yy"), (1.0, "zz"))
 H = trans_inv_operator(h2, 1:2, B)
 ```
 
-The model description stays the same while the basis changes.
+With embedding `E` from the sector into the product basis, `operator` and
+`trans_inv_operator` represent `E' * H * E`. This applies to individual local
+terms as well as symmetry-preserving sums. To construct a block between two
+different sectors, pass `DoubleBasis(target, source)` as the basis. See
+[Maps and Symmetrizers](maps.md) for examples.
+
+For a same-sector translation calculation, EDKit can act on one representative
+per orbit when it verifies that translating the stored local terms reproduces
+the same sum. Other symmetry combinations use all distinct product states in
+each source orbit, which can increase the cost of each application.
 
 ## Performance Tips
 
-### Accelerating matrix multiplication with `sparse!`
+### Repeated matrix-free products
 
-The default `H * M` path applies the operator matrix-free, which avoids
-storing the full matrix but pays a per-row overhead for digit manipulation
-and basis index lookups.  When multiplying by a matrix with a moderate
-number of columns (the typical case of applying H to a block of
-eigenvectors), this overhead dominates and the operation can be **10-1000x
-slower** than necessary.
-
-Call `sparse!(H)` once to cache the explicit sparse representation.  All
-subsequent `H * M` and `mul(H, M)` calls for matrix inputs will use the
-cached sparse matrix automatically:
+For a single vector, use `H * x` or `mul!(y, H, x)`. Large product spaces
+with local terms and common binary occupation sectors can use the faster
+kernels directly, reading the current terms on each call. To reuse the setup
+across products with a fixed Hamiltonian, prepare its action once:
 
 ```julia
-H = trans_inv_operator(spin("xx","yy","zz"), 1:2, basis)
+A = matrixfree(H)
+mul!(y, A, x)
+ψt = timeevolve(A, ψ0, 0.5)
+```
+
+`timeevolve(H, ψ0, t)` also prepares the action automatically. A prepared
+action can be passed as a callable to other iterative solvers. Rebuild it
+after changing local matrices or their site lists. Treat the basis as
+read-only while using the action.
+
+Full product spaces reuse each local matrix element across runs of spectator
+configurations, including for different local dimensions. In supported
+projected spaces the plan maps product configurations to basis coordinates.
+For a symmetry sector the plan can store the orbit phases and rows. Only when
+the local terms preserve the symmetry can one representative replace the
+whole orbit. Unsupported bases and symmetry lookups exceeding the
+preparation budget use the generic orbit action.
+
+Preparation may retain local transition tables, a diagonal vector, and
+basis lookup tables. The latter can be appreciable even for a sparse Hamiltonian.
+The cost of each matrix-free product depends on the local terms and the basis.
+A CSC product can be faster when its entries fit in memory. Include its
+construction time when comparing complete evolutions.
+
+### Explicit sparse multiplication
+
+Call `sparse!(H)` once to cache the explicit sparse representation.  All
+subsequent `*`, `mul`, and `mul!` calls will use the cached sparse matrix
+automatically for vector and matrix inputs:
+
+```julia
+H = trans_inv_operator(spin((1.0, "xx"), (1.0, "yy"), (1.0, "zz")), 1:2, basis)
 
 sparse!(H)             # one-time cost
 result = H * states    # now uses fast sparse matrix-matrix multiply
 clear_sparse_cache!()  # release memory when done
 ```
 
-Vector multiplication (`H * psi`) is unaffected and always uses the
-matrix-free kernel.
+Call `sparse!(H)` again to refresh the cached matrix after editing the local
+terms in place.
 
 **When not to use `sparse!`:**  For very large Hilbert spaces, the sparse
 matrix itself may consume significant memory (e.g. ~50 MiB for a
@@ -202,7 +252,8 @@ for details.
 | Threaded vector action | `mul(H, psi)` |
 | Repeated matrix actions (eigenvectors, etc.) | `sparse!(H)` then `H * M` |
 | Full diagonalization of small systems | `Array(H)` or `sparse(H)` |
-| In-place accumulation | `mul!(target, H, v)` |
+| In-place action | `mul!(target, H, v)` |
+| In-place accumulation | `mul!(target, H, v, 1, 1)` |
 | Closed-system real-time evolution | `timeevolve(H, psi0, t)` |
 
 ## When To Use Which Interface

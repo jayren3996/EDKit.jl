@@ -39,6 +39,7 @@ function SpinlessFermionBasis(dtype::DataType=Int64;
     L::Integer, N=nothing, nf::Union{Nothing, Real}=nothing, f=nothing,
     alloc::Integer=1000, threaded::Bool=true, small_N::Bool=true,
 )
+    _check_index_capacity(dtype, 2, L)
     base = convert(dtype, 2)
     if !isnothing(nf)
         isnothing(N) || error("Specify either N or nf, not both.")

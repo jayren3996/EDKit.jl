@@ -24,6 +24,19 @@ The TensorBasis base-2 operator application benchmark is:
 julia -e 'using Pkg; Pkg.activate(; temp=true); Pkg.add("BenchmarkTools"); Pkg.develop(path=pwd()); include("benchmark/tensor_base2_operator_apply.jl")'
 ```
 
+The matrix-free evolution benchmark covers product bases, fixed-charge and
+Hubbard sectors, and nonzero momenta in one and two dimensions. It measures
+Hamiltonian preparation, repeated `mul!`, Krylov cache construction, and
+complete `timeevolve` requests with and without CSC construction.
+It reports allocated and retained memory and compares each evolved state with
+evolution using a CSC matrix. Run the same script with `--project`
+pointing at each checkout to collect before and after measurements. An optional
+name fragment selects a subset of cases.
+
+```sh
+julia --project=. --threads=1 benchmark/matrixfree_evolution.jl
+```
+
 Record Julia version, thread count, exact command, and representative output in
 any benchmark note or PR description. Do not claim a speedup without before and
 after measurements from the same machine and Julia session shape.

@@ -40,17 +40,33 @@ pkg> add EDKit
 
 ## 🚀 Quick Start
 
-Build a translation-invariant Heisenberg chain and read off its ground-state energy:
+Find the ground state of a periodic antiferromagnetic spin-1/2 Heisenberg chain.
+For this chain of length 12 the ground state lies in the half-filled, zero-momentum
+sector. Add `KrylovKit` to the same Julia environment with `pkg> add KrylovKit`.
 
 ```julia
-using EDKit, LinearAlgebra
+using EDKit, LinearAlgebra, Random
+using KrylovKit: eigsolve
 
-L  = 12
-h2 = spin((1.0, "xx"), (1.0, "yy"), (1.0, "zz"))   # one Heisenberg bond
+L = 12
+B = basis(L = L, N = L ÷ 2, k = 0)
+h2 = spin((1.0, "xx"), (1.0, "yy"), (1.0, "zz"))
+H = trans_inv_operator(h2, 1:2, B)
 
-H  = trans_inv_operator(h2, 1:2, L)                # Σᵢ h2 on bond (i, i+1)
-E0 = eigvals(Hermitian(Array(H)))[1]
+v0 = randn(MersenneTwister(123), ComplexF64, size(H, 1))
+energies, states, info = eigsolve(x -> H * x, v0, 1, :SR; ishermitian = true)
+@assert info.converged >= 1
+
+E0, ψ0 = first(energies), first(states)
+residual = norm(H * ψ0 - E0 * ψ0)
+@assert residual < 1e-10
 ```
+
+KrylovKit applies `H` to vectors to find the lowest eigenpair. The residual
+checks that the returned state satisfies the eigenvalue equation for the original
+operator. For repeated solves or applications, you can assemble
+`H_sparse = sparse(H)` with `using SparseArrays` and pass
+`x -> H_sparse * x` instead. [Runnable ground-state example](examples/Basic/GroundState.jl).
 
 ## 🧭 Choosing a Basis
 
@@ -77,23 +93,22 @@ this table. Change the basis and the matrix shrinks to that sector while the mod
 
 <br>
 
-The same Heisenberg description, diagonalized in the full space and in one momentum/parity sector.
-The ground-state energies agree to machine precision while the sector matrix is far smaller (here
-4096 → 50 states).
+For a small chain, compare the lowest energies in the entire half-filled space
+and in its zero-momentum, even-parity sector. Here both matrices are small
+enough to materialize.
 
 ```julia
 using EDKit, LinearAlgebra
 
-L  = 12
+L = 8
 h2 = spin((1.0, "xx"), (1.0, "yy"), (1.0, "zz"))
 
-H_full = trans_inv_operator(h2, 1:2, L)                # 4096 states
-H_red  = trans_inv_operator(h2, 1:2,
-            basis(L = L, N = L ÷ 2, k = 0, p = 1))     # 50 states
+H_fixed = trans_inv_operator(h2, 1:2, basis(L = L, N = L ÷ 2))
+H_red = trans_inv_operator(h2, 1:2, basis(L = L, N = L ÷ 2, k = 0, p = 1))
 
-E_full = eigvals(Hermitian(Array(H_full)))[1]
-E_red  = eigvals(Hermitian(Array(H_red )))[1]
-abs(E_full - E_red)   # ≈ 1e-14
+E_fixed = eigmin(Hermitian(Array(H_fixed)))
+E_red = eigmin(Hermitian(Array(H_red)))
+abs(E_fixed - E_red)   # ≈ 1e-14
 ```
 
 </details>
@@ -176,8 +191,10 @@ Full documentation lives at **[jayren3996.github.io/EDKit.jl](https://jayren3996
 
 ## 🗂 Examples
 
-Runnable Jupyter notebooks live in [`examples/`](examples/):
+Runnable Julia scripts and Jupyter notebooks live in [`examples/`](examples/).
 
+- [`Basic/GroundState.jl`](examples/Basic/GroundState.jl) finds the lowest eigenpair with a matrix-free Krylov solve and checks the residual.
+- [`Models/LongitudinalStructureFactor.jl`](examples/Models/LongitudinalStructureFactor.jl) computes the exact `Szz(q, ω)` lines in the target momentum sector and checks each peak against a fixed-magnetization reference.
 - [`Basic/OperatorConstruction.ipynb`](examples/Basic/OperatorConstruction.ipynb) — build a Hamiltonian, apply it matrix-free, compare dense and sparse forms.
 - [`Basic/SymmetryReduction.ipynb`](examples/Basic/SymmetryReduction.ipynb) — full versus reduced bases and sector recombination.
 - [`Lindblad/DissipativeXXChain.ipynb`](examples/Lindblad/DissipativeXXChain.ipynb) — a small open-system walkthrough.

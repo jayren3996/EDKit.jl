@@ -2,6 +2,12 @@
 
 EDKit includes a bridge between exact-diagonalization data structures and ITensor-based tensor-network workflows.
 
+Install `ITensors` and `ITensorMPS` with Julia's package manager for MPS and MPO
+workflows, then load them with `using EDKit, ITensors, ITensorMPS`. Loading
+`EDKit` and `ITensors` alone enables the operator conversion, Pauli site type,
+and gate construction methods. The matrix-based Pauli algebra is available
+with `using EDKit`.
+
 This layer is useful when you want to:
 
 - convert state vectors into MPS form,
@@ -37,6 +43,7 @@ an orthogonal projector.
 
 ```julia
 using EDKit, ITensors
+using ITensors.SiteTypes: siteinds
 
 L = 4
 s = siteinds(2, L)
@@ -59,7 +66,9 @@ For entanglement diagnostics on MPS objects:
 
 - `ent_S(psi, b)` computes the entropy across bond `b`,
 - `ent_S!(psi, b)` is the in-place variant,
-- `ent_specs!(psi, b)` returns the singular values at that cut,
+- `ent_specs(psi, b)` and `ent_specs!(psi, b)` return the squared Schmidt
+  singular values at that cut, which are the reduced density matrix
+  eigenvalues for a normalized MPS,
 - `ent_S(psi)` returns the entropy profile along the chain.
 
 These are the tensor-network-side companions to the vector-based entanglement
@@ -76,7 +85,15 @@ The main pieces are:
 - `dissipation_mat` for the dissipator `D[L]`,
 - `mps2pmps`, `pmps2mpo`, and `mpo2pmpo` for Pauli-space tensor-network conversions.
 
+`mpo2pmpo(H, sites)` represents the map `ρ ↦ H * ρ * H'` on Pauli coefficients,
+including when `H` is complex or non-Hermitian.
+
 These tools apply to operator growth and Lindbladian tensor-network workflows.
+
+Use `EDKit.density_expect(psi, 4)` to evaluate `Z` at every site of a Pauli-space
+MPS. Passing the `Z` matrix instead gives the same result. A matrix on `n`
+qubits is evaluated on each contiguous block of `n` sites. Both forms divide
+by the all-identity coefficient by default.
 
 ## TEBD Gates
 
@@ -84,6 +101,7 @@ These tools apply to operator growth and Lindbladian tensor-network workflows.
 
 ```julia
 using EDKit, ITensors
+using ITensors.SiteTypes: siteinds
 
 L = 5
 ps = siteinds("Pauli", L)
@@ -92,6 +110,8 @@ gates = tebd4(fill(h2, L - 1), ps, 0.05)
 ```
 
 The lower-level `tebd_n!` routine applies an n-site TEBD update directly to an MPS.
+For gates that span the full chain, it applies the forward gate and then the
+backward gate before truncating and normalizing the updated state.
 
 ## When To Use This Layer
 

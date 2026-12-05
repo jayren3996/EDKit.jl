@@ -23,10 +23,8 @@
 
 ## Preferred Verification
 
-- targeted pattern:
+- targeted pattern from an environment containing EDKit, ITensors, and ITensorMPS:
   `~/.juliaup/bin/julia --project -e 'include("test/TestHelpers.jl"); include("test/<file>.jl")'`
-- full suite:
-  `~/.juliaup/bin/julia --project test/runtests.jl`
 - package-level:
   `~/.juliaup/bin/julia --project -e 'using Pkg; Pkg.test()'`
 

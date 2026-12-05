@@ -36,7 +36,10 @@ Hsparse = sparse(H)
 vals = eigvals(Hermitian(Hdense))
 ```
 
-The same `Operator` can be used as a matrix-free object or as an explicit matrix.
+Use the [matrix-free ground-state workflow](../getting-started.md#Find-the-Ground-State)
+when the lowest eigenpair is all you need. A runnable Heisenberg-chain example
+checks the result against both sparse and dense representations.
+[GroundState.jl](https://github.com/jayren3996/EDKit.jl/blob/main/examples/Basic/GroundState.jl).
 
 ## Build A Translation-Invariant Model
 

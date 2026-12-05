@@ -82,6 +82,8 @@ function (judge::TranslationParityJudge)(dgt::AbstractVector{<:Integer}, i::Inte
         isone(judge.P) || return (false, 0.0)
     end
 
+    isnothing(judge.F) || judge.F(reverse(dgt)) || return (false, 0.0)
+
     # Cycle digits
     for n in 1:judge.L-1
         circshift!(dgt, judge.A)
@@ -103,6 +105,9 @@ function (judge::TranslationParityJudge)(dgt::AbstractVector{<:Integer}, i::Inte
             isone(judge.K) || iseven(n) || return (false, 0.0)
             R = n 
             break
+        end
+        if !isnothing(judge.F)
+            (judge.F(dgt) && judge.F(reverse(dgt))) || return (false, 0.0)
         end
     end
 

@@ -21,7 +21,7 @@ covers `basis(...; symmetries=...)`.
 The two important objects are:
 
 - `EDKit.AbelianOperator(order, k, perm; inv=falses(length(perm)))`
-- `EDKit.AbelianBasis(; L, G, base=2, f=x->true, N=nothing, threaded=true)`
+- `EDKit.AbelianBasis(; L, G, base=2, f=nothing, N=nothing, threaded=true)`
 
 `EDKit.AbelianOperator` is one cyclic generator together with its phase
 representation. `EDKit.AbelianBasis` stores the canonical orbit
@@ -63,7 +63,8 @@ The `k` argument selects the character of that cyclic generator:
 
 - `k = 0` gives the trivial phase sector,
 - `k = order ÷ 2` gives a sign sector when `order` is even,
-- more generally the phase is `exp(2πimk / order)` after `m` applications.
+- after `m` applications, the orbit coefficient is `exp(2πim * k * m / order)`.
+  The corresponding generator eigenvalue is `exp(-2πim * k / order)`.
 
 ## Optional Digit Inversion
 
@@ -224,12 +225,15 @@ libraries whose sector labels count the opposite digit or use magnetization.
 
 ## Performance
 
-For `base=2` systems, several optimizations accelerate basis construction:
+Binary states on up to 62 sites use an integer orbit search. The search applies
+translations by rotating bits and uses compiled bit permutations for more
+general site maps. Translation-only lookup also uses integer arithmetic for
+higher local dimensions when the shift is recognized.
 
-- **Benes networks**: Permutations are compiled into bit-manipulation circuits for fast integer-state operations, avoiding digit-buffer overhead.
-- **Integer orbit search**: Canonical representatives are found by operating directly on integer states.
-- **Gosper's hack**: When `N` is fixed and `L <= 62`, only states in the requested fixed-`N` digit sector are enumerated, reducing the search space by a factor of `2^L / binomial(L, N)`.
-- **Multi-threading**: Basis construction is parallelized across available threads.
+For fixed `N`, the constructor directly generates the requested charge sector.
+Binary systems enumerate integers of fixed Hamming weight, and higher local
+dimensions enumerate bounded digit strings of the required sum. Large binary
+candidate sets and unconstrained scans can use multiple threads.
 
 ## Full Example: 2D Heisenberg Model
 

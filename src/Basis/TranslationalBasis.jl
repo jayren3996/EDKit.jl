@@ -107,6 +107,7 @@ function (judge::TranslationJudge)(dgt::AbstractVector{<:Integer}, i::Integer)
             check_momentum(n, judge.K, judge.L) || return (false, 0.0)
             return (true, judge.C[n])
         end
+        isnothing(judge.F) || judge.F(dgt) || return (false, 0.0)
     end
 
     # Finish a cycle
@@ -242,8 +243,8 @@ Returns:
 When `a > 1`, translations are taken by one unit cell rather than one site.
 
 Notes:
-- EDKit uses the convention `T|k⟩ = exp(-ik)|k⟩`, so the input `k` is mapped to
-  the internally consistent sign convention before phase factors are built.
+- For the active translation `T` that sends site `j` to `mod1(j+a, L)`,
+  `T|k⟩ = exp(-2πim*k/(L÷a))|k⟩`.
 - When `N` is supplied, the charge convention is the same one used by
   [`ProjectedBasis`](@ref).
 """
@@ -311,36 +312,37 @@ When this happend, we return index 1, and normalization 0, so it has no effect o
 """
 function index(b::TranslationalBasis, dgt::AbstractVector)
     I0 = index(dgt, base=b.B)
-    state = I0 - one(eltype(b.I))
-    Im, M = I0, 0
-    L = length(dgt)
-    A = b.A
-    TI = eltype(b.I)
-
-    if b.B == 2
-        mask = (one(TI) << L) - one(TI)
-        for i in 1:ncycle(b)-1
-            state = ((state >> A) | (state << (L - A))) & mask
-            In = state + one(TI)
-            isequal(In, I0) && break
-            In < Im && ((Im, M) = (In, i))
-        end
-    else
-        pow_shift = TI(b.B)^(L - A)
-        base_shift = TI(b.B)^A
-        for i in 1:ncycle(b)-1
-            state = _int_translate(state, pow_shift, base_shift)
-            In = state + one(TI)
-            isequal(In, I0) && break
-            In < Im && ((Im, M) = (In, i))
-        end
-    end
-
+    Im, M = _translation_canonical(I0, length(dgt), b.A, b.B, ncycle(b))
     i = binary_search(b.I, Im)
     iszero(i) && return (zero(eltype(b)), one(b.B))
     @inbounds N = b.C[M+1] * b.R[i]
     N, i
 end
+
+function _translation_canonical(I0::T, L::Integer, a::Integer, base::Integer, period::Integer) where T <: Integer
+    state = I0 - one(T)
+    Im, M = I0, 0
+    if base == 2
+        mask = (one(T) << L) - one(T)
+        for m in 1:period-1
+            state = ((state >> a) | (state << (L - a))) & mask
+            In = state + one(T)
+            In == I0 && break
+            In < Im && ((Im, M) = (In, m))
+        end
+    else
+        pow_shift = T(base)^(L - a)
+        base_shift = T(base)^a
+        for m in 1:period-1
+            state = _int_translate(state, pow_shift, base_shift)
+            In = state + one(T)
+            In == I0 && break
+            In < Im && ((Im, M) = (In, m))
+        end
+    end
+    Im, M
+end
+
 #-------------------------------------------------------------------------------------------------------------------------
 """
     order(b::TranslationalBasis)

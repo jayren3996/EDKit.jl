@@ -85,9 +85,9 @@ function assert_mul_variants_match_dense(H, x::AbstractVector, dense::AbstractMa
     @test H * x ≈ expected atol = atol rtol = rtol
     @test EDKit.mul(H, x) ≈ expected atol = atol rtol = rtol
 
-    accumulated = ones(ComplexF64, size(H, 1))
-    mul!(accumulated, H, x)
-    @test accumulated ≈ ones(ComplexF64, size(H, 1)) + expected atol = atol rtol = rtol
+    overwritten = ones(ComplexF64, size(H, 1))
+    mul!(overwritten, H, x)
+    @test overwritten ≈ expected atol = atol rtol = rtol
 
     scaled = ones(ComplexF64, size(H, 1))
     mul!(scaled, H, x, 2, 3)
@@ -104,9 +104,9 @@ function assert_mul_variants_match_dense(H, x::AbstractMatrix, dense::AbstractMa
     @test H * x ≈ expected atol = atol rtol = rtol
     @test EDKit.mul(H, x) ≈ expected atol = atol rtol = rtol
 
-    accumulated = ones(ComplexF64, size(H, 1), size(x, 2))
-    mul!(accumulated, H, x)
-    @test accumulated ≈ ones(ComplexF64, size(H, 1), size(x, 2)) + expected atol = atol rtol = rtol
+    overwritten = ones(ComplexF64, size(H, 1), size(x, 2))
+    mul!(overwritten, H, x)
+    @test overwritten ≈ expected atol = atol rtol = rtol
 
     scaled = ones(ComplexF64, size(H, 1), size(x, 2))
     mul!(scaled, H, x, 2, 3)

@@ -144,8 +144,8 @@ Supported Hamiltonian types: EDKit [`Operator`](@ref), `AbstractMatrix`,
 `LinearAlgebra.mul!(y, H, x)` is defined.
 
 # Keyword arguments
-- `tol`               : defect-monitor tolerance used to decide whether the
-  current basis is still valid. Default `1e-10`.
+- `tol`               : tolerance for the sampled time-integrated defect
+  relative to the anchor-state norm. Default `1e-10`.
 - `m_init`            : initial Lanczos dimension. Default `30`.
 - `m_max`             : largest Lanczos dimension the cache will ever reach
   before restarting from a new anchor. Default `60`.
@@ -159,7 +159,8 @@ Supported Hamiltonian types: EDKit [`Operator`](@ref), `AbstractMatrix`,
 - `bisect_iters`      : number of bisection refinements when shrinking a
   candidate interval. Default `12`.
 - `reuse_basis`       : allow a single basis to serve multiple output times
-  (this is the central optimization). Default `true`.
+  (default). With `false`, the next distinct output time starts from a new
+  basis anchored at the previous output.
 - `extend_basis`      : allow in-place extension of the current basis before
   falling back to a restart. Default `true`.
 - `normalize_output`  : **opt-in post-processing** that renormalizes every
@@ -186,6 +187,7 @@ function KrylovEvolutionCache(H, ψ0::AbstractVector;
     m_max  ≥ m_init || error("m_max must be ≥ m_init")
     m_max  ≤ N || (m_max = N)
     m_init ≤ m_max || (m_init = m_max)
+    isfinite(tol) && tol ≥ 0 || error("tol must be finite and nonnegative")
     nsample ≥ 2 || error("nsample must be ≥ 2")
     bisect_iters ≥ 0 || error("bisect_iters must be ≥ 0")
     extend_step ≥ 1 || error("extend_step must be ≥ 1")
@@ -207,8 +209,9 @@ function KrylovEvolutionCache(H, ψ0::AbstractVector;
     reduced_phase = Vector{Complex{R}}(undef, m_max)
     reduced_coeffs = Vector{Complex{R}}(undef, m_max)
 
-    cache = KrylovEvolutionCache{typeof(H), T, R}(
-        H, N, 0.0, 0.0, ψ_anchor, norm_anchor,
+    action = _evolution_action(H)
+    cache = KrylovEvolutionCache{typeof(action), T, R}(
+        action, N, 0.0, 0.0, ψ_anchor, norm_anchor,
         V, α, β, 0,
         R[], Matrix{R}(undef, 0, 0), R[], R[],
         R(tol), Int(m_init), Int(m_max), Int(extend_step),
@@ -226,6 +229,14 @@ function KrylovEvolutionCache(H, ψ0::AbstractVector;
     return cache
 end
 
+# Honor an explicitly cached CSC. Otherwise prepare the local operator once for
+# all Lanczos steps, extensions, and restarts within this evolution.
+_evolution_action(H) = H
+function _evolution_action(H::Operator)
+    S = _cached_sparse(H)
+    isnothing(S) ? matrixfree(H) : S
+end
+
 Base.size(cache::KrylovEvolutionCache) = (cache.N,)
 Base.length(cache::KrylovEvolutionCache) = cache.N
 
@@ -234,19 +245,6 @@ function Base.show(io::IO, c::KrylovEvolutionCache{TH,T,R}) where {TH,T,R}
           ", m=", c.m, "/", c.m_max,
           ", tol=", c.tol,
           ", t_anchor=", c.t_anchor, ")")
-end
-
-#---------------------------------------------------------------------------------------------------
-# Hamiltonian application
-#---------------------------------------------------------------------------------------------------
-# `mul!(y, H, x)` is LinearAlgebra's overwriting semantics, but EDKit `Operator`
-# multiplication accumulates into `y` instead of zeroing it first. This helper
-# makes the overwrite contract explicit and works uniformly for `Operator`,
-# `AbstractMatrix`, `SparseMatrixCSC`, `Hermitian`, etc.
-@inline function _apply!(y::AbstractVector, H, x::AbstractVector)
-    fill!(y, zero(eltype(y)))
-    mul!(y, H, x)
-    return y
 end
 
 #---------------------------------------------------------------------------------------------------
@@ -264,7 +262,7 @@ function _lanczos_build!(cache::KrylovEvolutionCache{TH,T,R}, m_target::Integer)
 
     for j in (m_start + 1):m_target
         vj = @view V[:, j]
-        _apply!(w, H, vj)
+        mul!(w, H, vj)
         cache.diagnostics.matvecs += 1
 
         if j > 1
@@ -285,24 +283,16 @@ function _lanczos_build!(cache::KrylovEvolutionCache{TH,T,R}, m_target::Integer)
             end
         end
 
-        βj = norm(w)
-        β[j] = R(βj)
-
-        # Lucky breakdown: the Krylov space is invariant; the anchor state is
-        # already exactly representable in the current subspace.
-        if βj ≤ sqrt(eps(R)) * max(one(R), abs(αj))
-            cache.m = j
-            β[j] = zero(R)
-            return true
-        end
-
         cache.m = j
-        if j + 1 ≤ size(V, 2)
-            vjp1 = @view V[:, j + 1]
-            invβ = one(T) / T(βj)
-            @inbounds @simd for i in eachindex(w)
-                vjp1[i] = w[i] * invβ
-            end
+        # The full space has no orthogonal frontier. Otherwise retain any
+        # nonzero coupling, however small, for the time-step error check.
+        βj = j == cache.N ? zero(R) : norm(w)
+        β[j] = βj
+        iszero(βj) && return true
+
+        vjp1 = @view V[:, j + 1]
+        @inbounds @simd for i in eachindex(w)
+            vjp1[i] = w[i] / βj
         end
     end
     return false
@@ -314,7 +304,8 @@ end
 function _build_reduced!(cache::KrylovEvolutionCache{TH,T,R}) where {TH,T,R}
     m = cache.m
     m ≥ 1 || error("Cannot build reduced propagator for empty basis")
-    diag   = cache.α[1:m]
+    # Remove the common energy before diagonalization and phase evaluation.
+    diag = cache.α[1:m] .- cache.α[1]
     offdiag = m > 1 ? cache.β[1:(m - 1)] : R[]
     Tm = SymTridiagonal(diag, offdiag)
     F  = eigen(Tm)
@@ -358,7 +349,8 @@ function _reconstruct_state!(ψ_out::AbstractVector, cache::KrylovEvolutionCache
     c = _reduced_coeffs(cache, τ)
     V = @view cache.V[:, 1:cache.m]
     mul!(ψ_out, V, c)
-    @. ψ_out *= cache.norm_anchor
+    scale = cache.norm_anchor * cis(-R(τ) * cache.α[1])
+    @. ψ_out *= scale
     if cache.normalize_output
         nrm = norm(ψ_out)
         nrm > 0 && (@. ψ_out /= nrm)
@@ -376,74 +368,48 @@ end
 # by the spectral spread ω = λ_max − λ_min of T_m. Sampling at spacing
 # Δτ ≲ π / ω therefore resolves every oscillation up to the Nyquist rate.
 #
-# The selector:
-#   1. Takes a free early-exit when |β_m| ≤ tol: the monitor cannot exceed tol
-#      anywhere, so the full candidate interval is accepted.
-#   2. Resolves the candidate interval so the monitor is sampled at the
-#      safety-factor-4 Nyquist rate. When fully resolving the whole candidate
-#      would need more than the sample cap, the *interval* is shrunk rather than
-#      the sampling under-resolved (`_resolved_interval`); the caller consumes
-#      the remainder via a restart, so the accuracy contract holds per step.
-#   3. Scans the monitor at those samples, finds the first failure, bisects
-#      that sub-interval to refine, and returns the largest accepted prefix.
-#
-# Why shrink instead of cap the samples: the Krylov error at time τ is bounded
-# by the *integrated* defect ∫₀^τ η(s) ds, not just η(τ). Under-sampling a long
-# interval can step over a narrow η peak, so the sampled points pass while the
-# integral — and hence the error — exceeds `tol`. Keeping the sampling at full
-# Nyquist resolution on every accepted interval closes that gap.
+# Bound the defect rate using the requested duration, including when the
+# interval needs multiple restarts. Sample on a grid that resolves the
+# projected dynamics, shortening intervals that exceed the sample budget.
 #---------------------------------------------------------------------------------------------------
 const _MONITOR_SAMPLE_CAP = 513
 
-function _resolved_interval(cache::KrylovEvolutionCache, τ_try::Float64)
-    base_n = cache.nsample
-    (isempty(cache.λ) || cache.m ≤ 1) && return base_n, τ_try
-    ω = Float64(cache.λ[end] - cache.λ[1])           # spectral spread of T_m
-    ω ≤ 0 && return base_n, τ_try
-    # Nyquist-style with a safety factor of 4: need this many samples to resolve
-    # every oscillation of the monitor over [0, τ_try].
-    n_req = ceil(Int, 4 * ω * τ_try / π) + 1
-    n_req ≤ base_n            && return base_n, τ_try
-    n_req ≤ _MONITOR_SAMPLE_CAP && return n_req, τ_try
-    # Full resolution would exceed the cap: shrink the interval to the largest
-    # span the cap can resolve (n_req(τ_eff) == cap), keeping the sampling rate.
-    τ_eff = (_MONITOR_SAMPLE_CAP - 1) * π / (4 * ω)
-    return _MONITOR_SAMPLE_CAP, τ_eff
+function _sampled_interval(base_n::Int, samples_per_unit::Real, τ_try::Float64)
+    budget = max(base_n, _MONITOR_SAMPLE_CAP)
+    required = samples_per_unit * τ_try
+    if required > budget - 1
+        return budget, Float64((budget - 1) / samples_per_unit)
+    end
+    return max(base_n, ceil(Int, required) + 1), τ_try
 end
 
-# Returns a *signed* `τ_valid` with the same sign as `τ_try` and
-# `|τ_valid| ≤ |τ_try|`. The defect monitor η(τ) is sampled along the path from
-# `0` to the signed `τ_try`; backward evolution (`τ_try < 0`) samples the same
-# monitor at negative arguments. All density/bisection logic operates on the
-# magnitude `|τ|`, so the forward path (`σ = +1`) is bit-for-bit unchanged.
-function _max_valid_interval(cache::KrylovEvolutionCache, τ_try::Real)
+function _resolved_interval(cache::KrylovEvolutionCache, τ_try::Float64)
+    ω = cache.λ[end] - cache.λ[1]
+    _sampled_interval(cache.nsample, 4 * ω / π, τ_try)
+end
+
+# A signed interval permits the same check in both time directions.
+function _max_valid_interval(cache::KrylovEvolutionCache, τ_try::Real, horizon::Real=abs(τ_try))
     τ_try == 0 && return 0.0
     σ = sign(Float64(τ_try))
     mag = abs(Float64(τ_try))
-    tol = cache.tol
+    βm = abs(cache.β[cache.m])
+    iszero(βm) && return Float64(τ_try)
+    rate_tol = cache.tol / horizon
+    βm ≤ rate_tol && return Float64(τ_try)
+    cache.m == 1 && return 0.0
 
-    # Early exit: the monitor is bounded above by |β_m|. If the Lanczos
-    # boundary coefficient itself is already below tolerance, the basis is
-    # valid for every τ along the path and the full candidate interval is safe.
-    if abs(cache.β[cache.m]) ≤ tol
-        return Float64(τ_try)
-    end
-
-    # Resolve the candidate interval; `mag` may shrink so the monitor stays fully
-    # sampled (see `_resolved_interval`). A shrunk interval that passes is a valid
-    # prefix, and the caller's loop consumes the remainder.
     n_eff, mag = _resolved_interval(cache, mag)
-    xs = range(0.0, mag, length=n_eff)            # magnitudes 0 … (possibly shrunk) |τ_try|
-
-    for k in 1:n_eff
+    xs = range(0.0, mag, length=n_eff)
+    for k in 2:n_eff
         η = _defect_monitor(cache, σ * xs[k])
-        if !isfinite(η) || η > tol
-            k == 1 && return 0.0
+        if !isfinite(η) || η > rate_tol
             lo = Float64(xs[k - 1])
             hi = Float64(xs[k])
             for _ in 1:cache.bisect_iters
                 mid = 0.5 * (lo + hi)
-                if _defect_monitor(cache, σ * mid) > tol
+                ηmid = _defect_monitor(cache, σ * mid)
+                if !isfinite(ηmid) || ηmid > rate_tol
                     hi = mid
                 else
                     lo = mid
@@ -461,6 +427,7 @@ end
 function _extend_basis!(cache::KrylovEvolutionCache)
     cache.extend_basis || return false
     cache.m < cache.m_max || return false
+    iszero(cache.β[cache.m]) && return false
     old_m = cache.m
     new_m = min(cache.m + cache.extend_step, cache.m_max)
     _lanczos_build!(cache, new_m)
@@ -519,7 +486,7 @@ function _ensure_valid_up_to!(cache::KrylovEvolutionCache, τ_target::Real)
     τ_remaining == 0 && return cache
 
     while true
-        τ_valid = _max_valid_interval(cache, τ_remaining)
+        τ_valid = _max_valid_interval(cache, τ_remaining, abs(τ_target))
 
         if abs(τ_valid) ≥ abs(τ_remaining)
             return cache
@@ -532,13 +499,8 @@ function _ensure_valid_up_to!(cache::KrylovEvolutionCache, τ_target::Real)
             end
         end
 
-        # If the current basis is not valid at all (τ_valid ≈ 0), we must not
-        # lose progress: try to extend, otherwise error.
-        if τ_valid == 0
-            if cache.m < cache.m_max && _extend_basis!(cache)
-                continue
-            end
-            error("KrylovEvolutionCache: basis at m=$(cache.m) is not valid at τ=0; " *
+        if τ_valid == 0 || cache.t_anchor + τ_valid == cache.t_anchor
+            error("KrylovEvolutionCache: basis at m=$(cache.m) cannot advance at the requested tolerance; " *
                   "consider increasing m_max or loosening tol")
         end
 
@@ -554,6 +516,7 @@ end
 # A cache evolves monotonically in one direction; the first nonzero motion away
 # from the last served time fixes it. Returns nothing; errors on a reversal.
 function _advance_direction!(cache::KrylovEvolutionCache, tf::Float64)
+    isfinite(tf) || throw(ArgumentError("timeevolve!: time must be finite"))
     Δ = tf - cache.t_latest
     if cache.direction == 0
         Δ != 0 && (cache.direction = Δ > 0 ? 1 : -1)
@@ -588,7 +551,7 @@ direction); mixing positive and negative times is rejected. One Lanczos basis is
 reused across as many requested times as possible before a restart happens.
 
 Keyword arguments are forwarded to [`KrylovEvolutionCache`](@ref). The
-additional keyword `return_diagnostics=true` (multi-time form only) causes the
+additional keyword `return_diagnostics=true` causes the
 function to return a tuple `(states, diagnostics)`.
 
 # Example
@@ -612,16 +575,10 @@ function timeevolve(H, ψ0::AbstractVector, ts::AbstractVector{<:Real};
                     return_diagnostics::Bool=false, kwargs...)
     any(>(0), ts) && any(<(0), ts) && error("timeevolve: ts must not mix positive and negative times; a single cache evolves in one direction. Split the request or use two caches.")
     cache = KrylovEvolutionCache(H, ψ0; kwargs...)
-    T = eltype(cache.ψ_anchor)
-    # Evolve monotonically away from t=0; sorting by |t| handles both forward
-    # (ascending) and backward (descending) time streams, then restore order.
-    perm = sortperm(ts; by=abs)
-    ts_sorted = collect(Float64.(ts[perm]))
-    out_sorted = Matrix{T}(undef, cache.N, length(ts))
-    timeevolve!(out_sorted, cache, ts_sorted)
-    out = similar(out_sorted)
-    @inbounds for i in eachindex(perm)
-        out[:, perm[i]] = view(out_sorted, :, i)
+    out = Matrix{eltype(cache.ψ_anchor)}(undef, cache.N, length(ts))
+    # Sort the traversal, then write directly to each caller-ordered column.
+    for i in sortperm(ts; by=abs)
+        _timeevolve_to!(view(out, :, i), cache, Float64(ts[i]))
     end
     return return_diagnostics ? (out, cache.diagnostics) : out
 end
@@ -639,15 +596,19 @@ non-increasing `t`. A negative `t` performs **backward** evolution
 (`exp(+i|t|H) ψ0`).
 """
 function timeevolve!(cache::KrylovEvolutionCache, t::Real)
-    tf = Float64(t)
+    _timeevolve_to!(similar(cache.ψ_anchor), cache, Float64(t))
+end
+
+function _timeevolve_to!(out::AbstractVector, cache::KrylovEvolutionCache, tf::Float64)
     _advance_direction!(cache, tf)
-    τ = tf - cache.t_anchor
-    _ensure_valid_up_to!(cache, τ)
-    ψ_out = similar(cache.ψ_anchor)
-    _reconstruct_state!(ψ_out, cache, tf - cache.t_anchor)
+    if !cache.reuse_basis && tf != cache.t_latest && cache.t_latest != cache.t_anchor
+        _restart_from_new_anchor!(cache, cache.t_latest - cache.t_anchor)
+    end
+    _ensure_valid_up_to!(cache, tf - cache.t_anchor)
+    _reconstruct_state!(out, cache, tf - cache.t_anchor)
     cache.t_latest = tf
     cache.diagnostics.total_times_served += 1
-    return ψ_out
+    return out
 end
 
 """
@@ -673,13 +634,7 @@ function timeevolve!(out::AbstractMatrix, cache::KrylovEvolutionCache,
         error("timeevolve!: ts must be monotonic (ascending for forward, descending for backward evolution)")
 
     for i in eachindex(ts)
-        tf = Float64(ts[i])
-        _advance_direction!(cache, tf)
-        τ = tf - cache.t_anchor
-        _ensure_valid_up_to!(cache, τ)
-        _reconstruct_state!(view(out, :, i), cache, tf - cache.t_anchor)
-        cache.t_latest = tf
-        cache.diagnostics.total_times_served += 1
+        _timeevolve_to!(view(out, :, i), cache, Float64(ts[i]))
     end
     return out
 end
@@ -693,12 +648,5 @@ the resulting state into `out`.
 function timeevolve!(out::AbstractVector, H, ψ0::AbstractVector, t::Real; kwargs...)
     length(out) == length(ψ0) || error("timeevolve!: output length mismatch")
     cache = KrylovEvolutionCache(H, ψ0; kwargs...)
-    tf = Float64(t)
-    _advance_direction!(cache, tf)
-    τ = tf - cache.t_anchor
-    _ensure_valid_up_to!(cache, τ)
-    _reconstruct_state!(out, cache, tf - cache.t_anchor)
-    cache.t_latest = tf
-    cache.diagnostics.total_times_served += 1
-    return out
+    _timeevolve_to!(out, cache, Float64(t))
 end

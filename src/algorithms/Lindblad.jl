@@ -21,7 +21,14 @@ jump operators `L`.
 
 All inputs are materialized as dense matrices.
 """
-lindblad(H, L) = Lindblad(Array(H), [Array(l) for l in L])
+function lindblad(H, L)
+    Hmat = Array(H)
+    jumps = [Array(l) for l in L]
+    if isempty(jumps) && !isconcretetype(eltype(jumps))
+        jumps = Matrix{eltype(Hmat)}[]
+    end
+    Lindblad(Hmat, jumps)
+end
 eltype(::Lindblad{T1, T2}) where {T1, T2} = promote_type(T1, T2)
 
 #---------------------------------------------------------------------------------------------------
@@ -71,8 +78,8 @@ end
 
 Return the expectation value of observable `O` in the density matrix `dm`.
 """
-expectation(O::AbstractMatrix, dm::DensityMatrix) = tr(O * dm.ρ)
-expectation(O::Hermitian, dm::DensityMatrix) = real(tr(O * dm.ρ))
+expectation(O::AbstractMatrix, dm::DensityMatrix) = dot(adjoint(O), dm.ρ)
+expectation(O::Hermitian, dm::DensityMatrix) = real(dot(adjoint(O), dm.ρ))
 #---------------------------------------------------------------------------------------------------
 """
     entropy(dm::DensityMatrix; α=1, cutoff=1e-20)
@@ -98,7 +105,7 @@ Returns:
 """
 function *(lb::Lindblad, ρ::Matrix)
     H, L = lb.H, lb.L
-    T = complex(promote_type(eltype(lb), eltype(ρ)))
+    T = complex(float(promote_type(eltype(lb), eltype(ρ))))
     out = Matrix{T}(undef, size(ρ))
     mul!(out, H, ρ, -1im, false)
     mul!(out, ρ, H, 1im, true)
@@ -163,26 +170,19 @@ matrices from Hamiltonian matrix `H`, linear jump matrix `L`, and optional
 quadratic dissipative terms `M`.
 """
 function quadraticlindblad(
-    H::AbstractMatrix, 
-    L::AbstractMatrix, 
-    M::AbstractVector{<:AbstractMatrix}
+    H::AbstractMatrix,
+    L::AbstractMatrix,
+    M::AbstractVector{<:AbstractMatrix}=Matrix[]
 )
-    B = L * L' 
-    shift = isempty(M) ? zeros(eltype(H), size(H)) : 8 * sum(Ms^2 for Ms in M)
-    X = H - 2 * real(B) + shift
-    Y = 4 * imag(B)
-    Z = [4 * Ms for Ms in M]
-    QuardraticLindblad(X, Y, Z)
-end
-
-function quadraticlindblad(
-    H::AbstractMatrix, 
-    L::AbstractMatrix
-)
-    B = L * L' 
+    B = L * L'
     X = H - 2 * real(B)
     Y = 4 * imag(B)
-    Z = Matrix{Float64}[]
+    if isempty(M)
+        Z = Matrix{eltype(X)}[]
+    else
+        X += 8 * sum(Ms^2 for Ms in M)
+        Z = [4 * Ms for Ms in M]
+    end
     QuardraticLindblad(X, Y, Z)
 end
 
@@ -301,8 +301,13 @@ Return the Majorana quadratic form
     Ĥ = -i/4 ∑ Hᵢⱼ ωᵢωⱼ 
 from the fermion quadratic form
     Ĥ = 1/2 ∑(Aᵢⱼ cᵢ⁺cⱼ + Bᵢⱼcᵢ⁺cⱼ⁺ + h.c.).
+
+The Hermitian conjugate and fermion anticommutation reduce the inputs to
+`(A + A') / 2` and `(B - transpose(B)) / 2`, respectively.
 """
 function majoranaform(A::AbstractMatrix, B::AbstractMatrix)
-    AR, AI, BR, BI = real(A), imag(A), real(B), imag(B)
+    Ah = (A + A') / 2
+    Ba = (B - transpose(B)) / 2
+    AR, AI, BR, BI = real(Ah), imag(Ah), real(Ba), imag(Ba)
     [-AI-BI AR-BR; -AR-BR -AI+BI]
 end

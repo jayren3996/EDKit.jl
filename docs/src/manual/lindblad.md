@@ -53,6 +53,8 @@ The public inputs are either:
 - a low-level [`LiouvillianMap`](@ref) built from explicit dense or sparse
   Hamiltonian and jump matrices.
 
+`LiouvillianMap` takes a snapshot of those matrices at construction.
+
 The outputs are always `DensityMatrix` objects. The solver is
 forward-only: requested times must be non-negative, and a persistent cache can
 only be advanced to later times.
@@ -167,7 +169,7 @@ the returned density is rescaled for presentation.
 
 The main controls are:
 
-- `tol`: defect-monitor tolerance. This is the primary accuracy knob.
+- `tol`: tolerance for the sampled time-integrated defect in the density matrix.
 - `m_init`: starting Arnoldi dimension.
 - `m_max`: largest Arnoldi dimension allowed before a restart becomes
   necessary.
@@ -189,10 +191,11 @@ response when you want more reliable output. Adjust `m_init` and `m_max` when
 the problem needs a larger reduced model to amortize well across the time
 window.
 
-`nsample` and `bisect_iters` are more advanced controls. The solver already
-adapts the effective sample count upward when the reduced model looks harder
-to certify, so `nsample` is best read as the minimum sampling density rather
-than the exact number of checks.
+The solver divides `tol` by the requested duration to obtain a defect-rate
+threshold and keeps that threshold across any restarts needed to reach the
+output. It increases the sample count for faster projected dynamics. If the
+candidate interval exceeds the sampling budget, it shortens the interval while
+preserving the required spacing.
 
 `normalize_trace = true` should be treated as presentation-oriented
 post-processing only. It rescales the returned density matrix; it does not
@@ -249,6 +252,18 @@ If you already understand the closed-system page, the open-system mental model
 is the same broad story with the extra caveats that come from density-matrix
 propagation and non-normal generators. For the unitary counterpart, see
 [Time Evolution](time-evolution.md).
+
+## Steady States
+
+Use [`steadystate`](@ref) to solve for a stationary density matrix directly.
+Pass `return_diagnostics=true` to get `(dm, info)`. The returned
+`info.relative_residual` measures `norm(A * dm.ρ) / norm(dm.ρ)` on the
+trace-normalized, Hermitized matrix. `info.min_eigenvalue` measures its
+smallest eigenvalue. Dense mode requires a unique stationary eigenmode and
+throws an error if it detects numerical degeneracy or a negative density-matrix
+eigenvalue beyond roundoff. Krylov mode assumes uniqueness. When a solver
+returns an estimate that fails its convergence checks, it emits a warning and
+sets `info.converged == false`.
 
 ## Legacy Dense Lindblad Stepper
 

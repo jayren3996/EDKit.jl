@@ -15,7 +15,7 @@ Typical uses:
 The two bases must have:
 
 - the same chain length,
-- the same local on-site base.
+- matching local dimensions at each site.
 
 The convention is:
 
@@ -82,9 +82,34 @@ share the same representative set or orbit normalization conventions.
 `DoubleBasis` therefore computes overlaps through the underlying physical
 product states rather than by matching stored representative indices directly.
 
-For `ProjectedBasis`, off-sector states are treated as zero contributions in the
-map construction rather than as hard errors. That behavior keeps the
-projection and embedding workflows practical.
+For `ProjectedBasis`, product states outside the sector contribute zero to
+the map.
+
+## Applying an operator between sectors
+
+Construct an operator on `DoubleBasis(target, source)` to obtain its projected
+block `E_target' * H * E_source`. The embeddings account for the normalization
+and phase of each product state in the sector. This works for an individual
+local term that connects distinct momentum sectors.
+
+```julia
+using EDKit, SparseArrays
+
+Bsource = TranslationalBasis(L=4, k=0)
+Btarget = TranslationalBasis(L=4, k=1)
+T = DoubleBasis(Btarget, Bsource)
+Hlocal = operator(spin("X"), [1], T)
+
+ψ = randn(ComplexF64, size(Bsource, 1))
+result = Hlocal * ψ
+block = sparse(Hlocal)
+```
+
+Use [`transition_action`](@ref) to apply the local terms of an existing
+operator with new source and target bases. Matrix inputs are accepted, with
+one state per column. You can supply the two bases directly as
+`transition_action(H, Btarget, Bsource, ψ)`. The action visits the product
+states belonging to the source orbits and avoids full-space vectors.
 
 ## When To Reach For This Layer
 

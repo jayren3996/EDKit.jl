@@ -15,31 +15,44 @@ using EDKit, Test, LinearAlgebra, SparseArrays
     @test size(B, 1) > 0
 end
 
-@testset "productstate: correct on reduced bases, errors out of sector" begin
+@testset "productstate: normalized state and physical sector weights" begin
     L = 4
-    v = [0, 1, 0, 1]
+    v = [0, 0, 0, 1]
+    full = TensorBasis(; L)
+    q = productstate(v, full)
+    @test eltype(q) == Float64
+    @test q == [0, 1, zeros(14)...]
 
-    # Reduced (Abelian) basis: must keep the orbit coefficient and place it at
-    # the right component, with the basis element type.
-    B = basis(; L, k=0)
-    s = productstate(v, B)
-    @test length(s) == size(B, 1)
-    Texp = eltype(B) <: Integer ? Float64 : eltype(B)
-    @test eltype(s) == Texp
-    c, I = EDKit.index(B, collect(v))
-    @test count(!iszero, s) == 1
-    @test s[I] == c
+    for makebasis in (basis, TranslationalBasis)
+        weights = Float64[]
+        for k in 0:L-1
+            B = makebasis(; L, k)
+            E = symmetrizer(DoubleBasis(full, B))
+            projected = productstate(v, B; normalize=false)
+            prepared = productstate(v, B)
+            @test eltype(prepared) == float(eltype(B))
+            @test projected ≈ E' * q
+            @test norm(projected) ≈ 1 / sqrt(L)
+            @test prepared ≈ normalize(projected)
+            push!(weights, norm(projected)^2)
+            # A nonrepresentative configuration exercises the complex bra phase.
+            shifted = [1, 0, 0, 0]
+            @test productstate(shifted, B; normalize=false) ≈
+                E' * productstate(shifted, full)
+            if k == 1
+                j = findfirst(!iszero, projected)
+                @test productstate(shifted, B; normalize=false)[j] ≈ -im / sqrt(L)
+            end
+        end
+        @test sum(weights) ≈ 1
+    end
 
-    # Out-of-sector config must error, not silently write onto vector 1.
-    Bp = basis(; L, N=2)                 # sum(dgt)==2 sector
-    @test_throws ErrorException productstate([1, 1, 1, 1], Bp)  # sum==4, not in sector
-
-    # Onsite basis still returns a Float64 unit vector (no behavior regression).
-    Bt = TensorBasis(L=L, base=2)
-    st = productstate(v, Bt)
-    @test eltype(st) == Float64
-    @test sum(st) == 1.0
-    @test count(!iszero, st) == 1
+    Bp = basis(; L, N=2)
+    @test_throws ErrorException productstate(v, Bp)
+    @test iszero(productstate(v, Bp; normalize=false))
+    @test_throws ArgumentError productstate([0, 0, 0, 2], full)
+    @test_throws DimensionMismatch productstate([0], full)
+    @test productstate([1, 2], MixedTensorBasis(dims=[2, 3])) == [0, 0, 0, 0, 0, 1]
 end
 
 # ---------------------------------------------------------------------------
@@ -144,20 +157,31 @@ end
     Yref = Array(H) * X
 
     clear_sparse_cache!()
-    # Uncached path stays correct (regression guard): 3-arg accumulates, 5-arg scales.
-    Y3 = zeros(T, d, 4); mul!(Y3, H, X);          @test Y3 ≈ Yref
+    # Uncached path stays correct (regression guard): 3-arg overwrites, 5-arg scales.
+    Y3 = ones(T, d, 4); mul!(Y3, H, X);          @test Y3 ≈ Yref
     Y5 = randn(T, d, 4); mul!(Y5, H, X, 2.0, 0.0); @test Y5 ≈ 2 .* Yref
 
     # Cached path gives identical results.
     sparse!(H)
-    Yc3 = zeros(T, d, 4); mul!(Yc3, H, X);          @test Yc3 ≈ Yref
+    Yc3 = ones(T, d, 4); mul!(Yc3, H, X);          @test Yc3 ≈ Yref
     Yc5 = randn(T, d, 4); mul!(Yc5, H, X, 2.0, 0.0); @test Yc5 ≈ 2 .* Yref
 
     # Prove mul! actually READS the cache: poison the cached matrix and observe
     # the result change (matrix-free would ignore the poisoned entry).
     Sorig = EDKit._cached_sparse(H)
-    EDKit._SPARSE_CACHE[objectid(H)] = 3 .* Sorig
+    EDKit._SPARSE_CACHE[H] = 3 .* Sorig
     Yp = zeros(T, d, 4); mul!(Yp, H, X);  @test Yp ≈ 3 .* Yref
+    x = X[:, 1]
+    y = ones(T, d)
+    mul!(y, H, x)
+    @test y ≈ 3 .* Yref[:, 1]
+    @test H * x ≈ y
+    @test EDKit.mul(H, x) ≈ y
+    Hcopy = operator(copy.(H.M), H.I, B)
+    @test EDKit._cached_sparse(Hcopy) === nothing
+    @test Hcopy * x ≈ Yref[:, 1]
+    sparse!(H)
+    @test H * x ≈ Yref[:, 1]
     clear_sparse_cache!()
 end
 
@@ -200,6 +224,13 @@ end
     @test EDKit.expm(B) ≈ exp(B)
     v = randn(4)
     @test EDKit.expv(B, v) ≈ exp(B) * v
+    V = hcat(v, reverse(v))
+    @test EDKit.expv(B, V; λ=0.1im) ≈ exp(0.1im * B) * V
+
+    n = 20_000
+    rates = range(-3.0, 3.0; length=n)
+    A_sparse = spdiagm(0 => collect(rates))
+    @test EDKit.expv(A_sparse, ones(n); λ=0.5) ≈ exp.(0.5 .* rates)
 end
 
 @testset "gapratio-1: sorting + degeneracy handling" begin

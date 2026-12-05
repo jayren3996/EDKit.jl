@@ -95,13 +95,10 @@ function fermion(op::AbstractString, span::Integer=length(op); convention::Symbo
         return mat
     end
 
-    # Two-character ±±/+-/-+ ops. The JW string is a diagonal of ±1 and each
-    # endpoint is the rank-2 σ⁻ / σ⁺, so the full local matrix has only
-    # 2^(span-1) nonzeros. Building it sparse avoids the 2^span × 2^span
-    # dense intermediate that would OOM for span ≳ 20.
+    # Two-character ±±/+-/-+ ops. Construct the endpoint matrix once and
+    # materialize the 2^(span-2) entries of the requested sparse matrix.
     σ⁺_sp = sparse(Array(spin_Sp(2)))
     σ⁻_sp = sparse(Array(spin_Sm(2)))
-    σ_z_sp = sparse([1.0 0.0; 0.0 -1.0])  # spin_Sz gives Sz = σ_z/2; we want σ_z = diag(1, -1)
 
     site1 = op[1] == '+' ? σ⁻_sp : op[1] == '-' ? σ⁺_sp :
             error("Unsupported operator char: '$(op[1])' in \"$op\".")
@@ -113,12 +110,8 @@ function fermion(op::AbstractString, span::Integer=length(op); convention::Symbo
     #   σ⁺ σ_z = −σ⁺  → "-? " → −1
     sign = op[1] == '+' ? 1.0 : -1.0
 
-    mat = site1
-    for k in 2:span-1
-        mat = kron(mat, σ_z_sp)
-    end
-    mat = kron(mat, site2)
-    sign * mat
+    endpoint = sign * kron(site1, site2)
+    span == 2 ? endpoint : sparse(_JWLocalMatrix(endpoint, Int(span), false))
 end
 
 """
@@ -136,8 +129,8 @@ Supported `op` strings:
   Require `length(sites) == 1`.
 - `"+-"`, `"-+"`, `"++"`, `"--"` — two-site fermion products. Require
   `length(sites) == 2`. The operator's support is the contiguous block
-  `min(sites):max(sites)`, with the JW `σ_z` string baked in on intermediate
-  sites by [`fermion`](@ref).
+  `min(sites):max(sites)`. The Jordan–Wigner sign is computed from the
+  occupations of the intermediate modes.
 - `"nn"` — two-site density-density `n_i n_j`. Require `length(sites) == 2`,
   `sites[1] != sites[2]`. Order-insensitive (`n_i` and `n_j` commute).
 
@@ -162,11 +155,7 @@ function fermion_operator(op::AbstractString, sites::AbstractVector{<:Integer},
     all(s -> 1 <= s <= L, sites) ||
         error("Each entry of `sites` must lie in 1:$L for the supplied basis (got $sites).")
 
-    # JW-bearing operators (c†, c, c†c†, cc, c†c, cc†) do not commute with
-    # spatial permutation symmetries. Embedding them on an AbstractPermuteBasis
-    # would silently produce wrong eigenvalues. Diagonal/identity operators
-    # carry no JW string and remain valid on any onsite permutation — gated
-    # via `jw_string_required` so new diagonal ops are safe by default.
+    # Physical fermion translations include occupation-dependent signs.
     if B isa AbstractPermuteBasis && !(B isa TranslationalFermionBasis) && jw_string_required(op)
         error("fermion_operator(\"$op\", $(sites), ::$(typeof(B))) is not supported: " *
               "the Jordan-Wigner string for c†/c does not commute with the symmetry of " *
@@ -185,7 +174,7 @@ function fermion_operator(op::AbstractString, sites::AbstractVector{<:Integer},
         return operator(fermion(op), [sites[1]], B)
     end
 
-    # Single-site c† or c — embed with explicit left-string JW prefix.
+    # Single-site c† or c — store the endpoint and its left parity prefix.
     if length(op) == 1
         c = op[1]
         c == '+' || c == '-' || error("Unsupported single-site operator \"$op\". Supported: \"n\", \"z\", \"I\", \"+\", \"-\".")
@@ -194,17 +183,7 @@ function fermion_operator(op::AbstractString, sites::AbstractVector{<:Integer},
         if i == 1
             return operator(fermion(op), [1], B)
         end
-        # Sparse JW prefix: i−1 σ_z factors (each diagonal) kron'd with the
-        # endpoint σ⁻ / σ⁺. The full local matrix has 2^(i-1) nonzeros, so
-        # a sparse build is O(2^(i-1)) memory vs the 2^i × 2^i dense
-        # intermediate (which OOMs for i ≳ 20).
-        σ_z_sp   = sparse([1.0 0.0; 0.0 -1.0])
-        endpoint = sparse(fermion(op))
-        mat = σ_z_sp
-        for k in 2:i-1
-            mat = kron(mat, σ_z_sp)
-        end
-        mat = kron(mat, endpoint)
+        mat = _JWLocalMatrix(sparse(fermion(op)), Int(i), true)
         return operator(mat, collect(1:i), B)
     end
 
@@ -217,8 +196,7 @@ function fermion_operator(op::AbstractString, sites::AbstractVector{<:Integer},
     if op == "nn"
         i == j && error("\"nn\" on the same site reduces to \"n\" (n^2 = n). Use fermion_operator(\"n\", [i], B) instead.")
         lo, hi = minmax(i, j)
-        span = hi - lo + 1
-        return operator(fermion("nn", span), collect(lo:hi), B)
+        return operator(fermion("nn", 2), [lo, hi], B)
     end
 
     if i == j
@@ -244,16 +222,17 @@ function fermion_operator(op::AbstractString, sites::AbstractVector{<:Integer},
         #  "++" with i>j: c†_hi c†_lo = -c†_lo c†_hi          (fermionic anticommutation)
         #  "--" with i>j: c_hi c_lo  = -c_lo c_hi             (fermionic anticommutation)
         if op == "+-" || op == "-+"
-            fermion(op, span)'
+            sparse(fermion(op, 2)')
         elseif op == "++" || op == "--"
-            -fermion(op, span)
+            -fermion(op, 2)
         else
             error("Unsupported swap-mode fermion operator: \"$op\"")
         end
     else
-        fermion(op, span)
+        fermion(op, 2)
     end
-    operator(local_op, collect(lo:hi), B)
+    mat = span == 2 ? local_op : _JWLocalMatrix(local_op, Int(span), false)
+    operator(mat, collect(lo:hi), B)
 end
 
 """
@@ -263,19 +242,17 @@ end
 Build a translationally-invariant fermion operator by summing
 `fermion_operator(op, mod1.(support .+ t, L), B)` over `t = 0, 1, …, L-1`.
 
-Unlike [`trans_inv_operator`](@ref) — which duplicates the same local matrix
-on every translation — this helper rebuilds the Jordan-Wigner string for each
-translated bond, so the wrap-around term carries the correct long-way JW
-chain through sites `2, …, L-1`. Without that chain the boundary bond is
-silently wrong at particle number `N ≥ 2` (the single-particle sector is
-accidentally correct).
+Each translated term uses the Jordan–Wigner interval between its translated
+endpoints. On a nearest-neighbor ring the wrap-around term therefore includes
+the parity of sites `2, …, L-1`.
 
-Accepts any [`AbstractOnsiteBasis`](@ref) — [`SpinlessFermionBasis`](@ref),
-[`TensorBasis`](@ref), and `base=2` [`ProjectedBasis`](@ref) all work, since
-the JW string is purely an on-site permutation in those representations.
-Symmetry-reduced fermion bases (`AbstractPermuteBasis`) are not yet
-supported; see the "Symmetry caveats" section of the spinless fermions
-manual.
+Accepts binary onsite bases and [`TranslationalFermionBasis`](@ref). The
+latter includes fermionic exchange signs in its momentum sectors.
+For a [`SpinfulFermionBasis`](@ref), `L` in the sum is the number of modes
+`B.L * B.S`. The cyclic shift can move a mode between species blocks. For
+physical translations that preserve species, translate the site labels in
+`(site, spin)` tuples modulo `B.L`, or use [`hubbard`](@ref) for
+nearest-neighbor Hubbard hopping.
 
 # Example: tight-binding ring with PBC
 ```julia
@@ -365,8 +342,9 @@ Keyword arguments:
 - `μ`        : chemical potential.
 - `boundary` : `:periodic` (ring) or `:open` (chain).
 
-On a 2-site `:periodic` lattice the single bond is counted once (the generic
-ring would otherwise traverse it twice). Returns an [`Operator`](@ref).
+A one-site lattice has only on-site terms. On a two-site periodic lattice
+the single bond is counted once. Returns an [`Operator`](@ref), including
+when all terms vanish.
 """
 function hubbard(B::SpinfulFermionBasis; t::Real=1.0, U::Real=0.0, μ::Real=0.0,
         boundary::Symbol=:periodic)
@@ -374,28 +352,37 @@ function hubbard(B::SpinfulFermionBasis; t::Real=1.0, U::Real=0.0, μ::Real=0.0,
     boundary in (:periodic, :open) || error("boundary must be :periodic or :open (got $boundary).")
     L = B.L
 
-    bonds = if boundary === :open
-        [(i, i + 1) for i in 1:L-1]
-    elseif L == 2
-        [(1, 2)]                                  # ring with one distinct bond
-    else
-        [(i, mod1(i + 1, L)) for i in 1:L]
-    end
-
-    total = nothing
-    for (i, j) in bonds, σ in (:↑, :↓)
-        hop = fermion_operator("+-", [(i, σ), (j, σ)], B)   # c†_{iσ} c_{jσ}
-        total = total + (-t) * (hop + adjoint(hop))
+    T = promote_type(Float64, typeof(t), typeof(U), typeof(μ))
+    mats = Union{SparseMatrixCSC{T, Int}, _JWLocalMatrix{T}}[]
+    inds = Vector{Int}[]
+    if L > 1 && !iszero(t)
+        hop = fermion("+-", 2)
+        bond = convert(SparseMatrixCSC{T, Int}, (-t) * (hop + hop'))
+        for offset in (0, L)
+            for i in 1:L-1
+                push!(mats, bond)
+                push!(inds, [offset + i, offset + i + 1])
+            end
+            if boundary === :periodic && L > 2
+                push!(mats, _JWLocalMatrix(bond, L, false))
+                push!(inds, collect((offset + 1):(offset + L)))
+            end
+        end
     end
     if !iszero(U)
+        interaction = convert(SparseMatrixCSC{T, Int}, U * fermion("nn", 2))
         for i in 1:L
-            total = total + U * fermion_operator("nn", [(i, :↑), (i, :↓)], B)
+            push!(mats, interaction)
+            push!(inds, [i, i + L])
         end
     end
     if !iszero(μ)
-        for i in 1:L, σ in (:↑, :↓)
-            total = total + (-μ) * fermion_operator("n", [(i, σ)], B)
+        density = convert(SparseMatrixCSC{T, Int}, (-μ) * sparse(fermion("n")))
+        for mode in 1:2L
+            push!(mats, density)
+            push!(inds, [mode])
         end
     end
-    total
+    isempty(mats) && return operator(SparseMatrixCSC{T, Int}[], inds, B)
+    operator(mats, inds, B)
 end

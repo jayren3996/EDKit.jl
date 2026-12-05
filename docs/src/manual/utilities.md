@@ -27,7 +27,9 @@ The input spectrum should already be sorted.
 
 ## Product States In A Basis
 
-`productstate(v, B)` returns the basis vector associated with a product configuration `v` inside the basis `B`.
+`productstate(v, B)` projects a product configuration `v` onto basis `B`
+and returns a unit vector when the projection is nonzero. The digits in
+`v` label local states starting at zero.
 
 ```julia
 using EDKit
@@ -39,9 +41,10 @@ psi = productstate([0, 1, 0, 1, 0, 1], B)
 This is useful when you want a simple initial state inside a constrained or
 symmetry-aware basis without manually working out the representative index.
 
-The configuration should belong to the basis sector you chose. In other words,
-if `B` fixes particle number, parity, or other constraints, the digits you pass
-to `productstate` should respect those constraints too.
+Use `productstate(v, B; normalize=false)` to keep the projection amplitude.
+The squared norm of that vector is the sector weight. A configuration can
+have weight in multiple momentum sectors. A zero projection returns a
+zero vector with `normalize=false` and raises an error with the default.
 
 There is also an ITensor-side `productstate(sites, states)` method for building
 product MPS objects from local state vectors.
@@ -62,17 +65,18 @@ U = EDKit.expm(A; order=12)
 w = EDKit.expv(A, v; order=12, λ=0.1)
 ```
 
-These helpers are deliberately simple: a fixed-order Taylor expansion with no
-adaptive error control. They are convenient for quick experiments, for
-computing a small dense exponential in a test, or for one-off evolution of a
-low-dimensional auxiliary operator.
+These helpers use a scaled, fixed-order Taylor expansion with no adaptive
+error control. `EDKit.expm` forms the exponential matrix.
+`EDKit.expv` applies the Taylor polynomial repeatedly to a vector or block,
+using working memory proportional to that input and preserving sparse storage
+for `A`.
 
 They are **not** the right tool for real-time dynamics of a many-body
 Hamiltonian:
 
 - there is no adaptive error control,
 - there is no Krylov subspace that would let you reuse work across output times,
-- and the fixed-order Taylor series loses accuracy quickly as `‖λA‖` grows.
+- errors can accumulate as the scale and number of steps increase.
 
 For demanding closed-system many-body dynamics, prefer the adaptive
 Krylov/Lanczos propagator documented in [Time Evolution](time-evolution.md).
@@ -94,13 +98,14 @@ constrain a Hamiltonian from target state data.
 
 `covmat(ops, v)` builds the covariance matrix of a list of operators on one
 target state or an ensemble of target states. `qimsolve(ops, v; tol=...)` then
-extracts the small-variance directions from that covariance matrix.
+returns orthonormal columns of operator coefficients. Each column represents a
+direction whose measured variance is at most `tol`.
 
 ```julia
-using EDKit
+using EDKit, LinearAlgebra
 
-ops = [randn(4, 4) for _ in 1:3]
-psi = randn(4)
+ops = [Hermitian(randn(4, 4)) for _ in 1:3]
+psi = normalize(randn(4))
 
 C = covmat(ops, psi)
 sol = qimsolve(ops, psi; tol=1e-7)
@@ -110,8 +115,8 @@ The operator list may contain dense matrices or EDKit `Operator` objects, and
 the target data may be one vector or a matrix whose columns represent several
 target states.
 
-For a matrix of target states, `covmat` computes variance in their equally
-weighted mixture. Thus a zero-variance operator must have the same eigenvalue
+For a matrix of target states, `covmat` uses the supplied column amplitudes in
+`ρ = v*v'/size(v,2)`. Unit-norm columns give an equally weighted mixture. Thus a zero-variance operator must have the same eigenvalue
 on all the states. To find an operator for which each state is an eigenstate,
 possibly with different eigenvalues, use [`eigenstate_operators`](@ref):
 
@@ -126,8 +131,7 @@ The new function normalizes each state, supports weights, and also provides
 `objective=:mixture`. Its default `metric=:coefficients` is inexpensive and
 supports matrix-free EDKit operator action, but depends on how candidates are
 scaled. `metric=:operator` uses their physical Hilbert–Schmidt overlap and
-removes dependent operators; it requires dense matrices. The legacy `covmat`
-and `qimsolve` retain their original behavior.
+removes dependent operators. This metric requires dense matrices.
 
 ## Conserved and Slow Operators
 

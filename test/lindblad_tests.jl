@@ -1,7 +1,16 @@
+@testset "Density-matrix expectation contracts general complex operators" begin
+    ρ = densitymatrix(ComplexF64[1 im; -im 3] / 4)
+    O = ComplexF64[1 2+3im; 4-2im -5im]
+    @test expectation(O, ρ) ≈ tr(O * ρ.ρ)
+    @test expectation(sparse(O), ρ) ≈ tr(O * ρ.ρ)
+    @test expectation(Hermitian(O), ρ) isa Real
+    @test expectation(Hermitian(O), ρ) ≈ real(tr(Hermitian(O) * ρ.ρ))
+end
+
 @testset "Lindblad Dynamics" begin
     @testset "Empty jump list reduces to unitary evolution" begin
         H = ComplexF64[0 1; 1 0]
-        lb = lindblad(H, Matrix{ComplexF64}[])
+        lb = lindblad(H, Matrix[])
         dm = densitymatrix(ComplexF64[1.0, 0.0])
 
         dt = 0.05
@@ -9,6 +18,16 @@
         U = exp(-1im * H * dt)
         expected = U * dm.ρ * U'
         @test evolved.ρ ≈ expected atol = 1e-12
+    end
+
+    @testset "Integer input to the Taylor stepper" begin
+        H = zeros(Int, 2, 2)
+        jump = [0 1; 0 0]
+        lb = lindblad(H, [jump])
+        ρ = [1 1; 1 1]
+        @test lb * ρ ≈ [1 -0.5; -0.5 -1]
+        dm = densitymatrix([0, 1])
+        @test lb(dm, 0.1; order=8).ρ ≈ [1-exp(-0.1) 0; 0 exp(-0.1)]
     end
 
     @testset "Single-Site Amplitude Damping" begin
@@ -37,10 +56,6 @@
     end
 
     @testset "Quadratic and Many-Body XX Loss Match" begin
-        ql_empty = quadraticlindblad(zeros(4, 4), zeros(ComplexF64, 4, 2), Matrix{Float64}[])
-        @test ql_empty isa EDKit.QuardraticLindblad
-        @test ql_empty(covariancematrix([1, 0]), 0.1, order = 4) isa EDKit.CovarianceMatrix
-
         function quadratic_chain(L, r, a, b, c)
             H1 = zeros(2L, 2L)
             for i in 1:L-1
@@ -128,5 +143,57 @@
 
         @test tr(dm.ρ) ≈ 1.0 atol = 1e-8
         @test norm(n_manybody - n_quadratic) ≤ 1e-5
+    end
+
+    @testset "Majorana form of triangular pairing input" begin
+        A = ComplexF64[1 2+im; 0 -1+im]
+        B = ComplexF64[0 1+im; 0 0]
+        H = majoranaform(A, B)
+        @test H == -transpose(H)
+        @test H == majoranaform((A + A') / 2, (B - transpose(B)) / 2)
+
+        Hpair = majoranaform(zeros(2, 2), B)
+        cm = covariancematrix([1, 0])
+        jumps = zeros(4, 0)
+        for ql in (quadraticlindblad(Hpair, jumps), quadraticlindblad(Hpair, jumps, Matrix[]),
+                   quadraticlindblad(Hpair, jumps, Matrix{Float64}[]))
+            @test iszero(ql * cm.Γ)
+            @test ql(cm, 0.1; order=8).Γ ≈ cm.Γ
+            vacuum = ql(covariancematrix([0, 0]), 0.1; order=8)
+            @test diag(fermioncorrelation(vacuum, 1)) ≈ fill(sin(abs(B[1, 2]) * 0.1 / 2)^2, 2)
+        end
+    end
+
+    @testset "Dense steady state requires a unique stationary mode" begin
+        H = ComplexF64[-1 -2-im; -2+im 1]
+        @test_throws r"a unique steady state is required" steadystate(H, Matrix[]; method=:dense)
+
+        I2 = Matrix{Float64}(I, 2, 2)
+        jump = [0 1; 0 0]
+        A = LiouvillianMap(kron(H, I2), [kron(I2, jump)])
+        @test iszero(A * kron(I2, [1 0; 0 0]))
+        @test !iszero(A * kron(I2, [0 0; 0 1]))
+        @test_throws r"a unique steady state is required" steadystate(A; return_diagnostics=true)
+
+        dm, info = steadystate(zeros(2, 2), [jump]; return_diagnostics=true)
+        @test info.converged
+        @test info.min_eigenvalue ≈ eigmin(Hermitian(dm.ρ))
+    end
+
+    @testset "LiouvillianMap snapshots its inputs" begin
+        for materialize in (identity, sparse)
+            H = materialize([0 1; 1 0])
+            jump = materialize([0 1; 0 0])
+            jumps = [jump]
+            ρ = [0 0; 0 1]
+            A = LiouvillianMap(H, jumps)
+            derivative = A * ρ
+            @test derivative ≈ [1 -im; im -1]
+            H[1, 2] = 2
+            jump[1, 2] = 2
+            empty!(jumps)
+            @test A * ρ ≈ derivative
+            @test iszero(tr(A * ρ))
+        end
     end
 end

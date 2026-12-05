@@ -194,20 +194,60 @@ are different group actions:
   fermionic signs from re-ordering the JW string. These signs depend on
   the total particle number `N` and the parity of the permutation.
 
-For this reason EDKit currently does **not** support symmetry-reduced fermion
-bases. Calling [`fermion_operator`](@ref) with a [`TranslationalBasis`](@ref),
-[`ParityBasis`](@ref), [`FlipBasis`](@ref), [`ParityFlipBasis`](@ref), or
-`AbelianBasis` on a JW-bearing operator (`"+"`, `"-"`, `"+-"`, `"-+"`, `"++"`,
-`"--"`) raises an error rather than silently returning the wrong matrix.
+Use [`TranslationalFermionBasis`](@ref) for momentum-resolved spinless
+fermions. Its translation carries the exchange sign for occupied modes
+crossing the boundary. The spin-permutation bases reject Jordan–Wigner-bearing
+terms. A local density has no Jordan–Wigner string, but translation still
+sends `n_i` to `n_{i+1}`. Its matrix inside a momentum sector therefore
+requires projection of the local term.
 
-Diagonal operators (`"n"`, `"z"`, `"I"`, `"nn"`) do **not** carry a JW string
-and commute with any onsite permutation, so they remain valid on every basis.
+```julia
+B = TranslationalFermionBasis(L=8, N=4, k=0)
+hop = trans_inv_fermion_operator("+-", [1, 2], B)
+H = -(hop + adjoint(hop))
+```
 
-**Recommended workflow:** for fermion problems use
-[`SpinlessFermionBasis`](@ref) with `N=…` or `nf=…` (and any extra predicate
-filter via `f=…`). Build translation-invariant Hamiltonians with
-[`trans_inv_fermion_operator`](@ref) so the wrap-around bond carries the
-correct Jordan-Wigner chain.
+For a spinful chain, `SpinfulFermionBasis(L=6, N=(3,2))` fixes the
+two species separately. `hubbard(B; t=1.0, U=4.0)` builds the Hubbard
+Hamiltonian on that basis. A density product uses the two endpoints
+regardless of their separation.
+
+The integer support in `trans_inv_fermion_operator` refers to modes. On a
+spinful basis the sum cycles through all `B.L * B.S` modes in blocked order,
+so a mode crossing the end of a species block enters the next species. To
+translate a spin-preserving bond around the physical lattice, keep the spin
+label fixed and shift the site labels modulo `B.L`:
+
+```julia
+B = SpinfulFermionBasis(L=6, N=(3, 2))
+hop_up = sum(fermion_operator("+-", [(i, :up), (mod1(i + 1, B.L), :up)], B)
+             for i in 1:B.L)
+```
+
+## Composing operators across sectors
+
+A product can preserve a sector even when either factor changes the particle
+numbers. For a product `A * C`, project `C` from the initial sector into
+the intermediate sector it reaches, then project `A` from that sector into
+the final sector. For example, a two-site spin exchange starting in
+`(N↑, N↓) = (1, 1)` can pass through `(0, 2)`:
+
+```julia
+using SparseArrays
+
+B = SpinfulFermionBasis(L=2, N=(1, 1))
+mid = SpinfulFermionBasis(L=2, N=(0, 2))
+up1, down1 = fermionmode(B, 1, :up), fermionmode(B, 1, :down)
+up2, down2 = fermionmode(B, 2, :up), fermionmode(B, 2, :down)
+C = fermion_operator("+-", [down2, up2], DoubleBasis(mid, B))
+A = fermion_operator("+-", [up1, down1], DoubleBasis(B, mid))
+exchange = sparse(A) * sparse(C)
+```
+
+Here `DoubleBasis(target, source)` gives each factor its input and output
+coordinates. Projecting both factors into `B` would give zero, because each
+spin flip changes the species counts. This exchange instead has a matrix
+element of `-1` in the blocked occupation convention.
 
 ## ITensor / MPS interface
 
@@ -237,15 +277,12 @@ Supported:
 
 Not yet supported:
 
-- Spinful fermion basis with separate `(N↑, N↓)` sectors
-- Symmetry-reduced fermion bases (translation, parity, particle-hole). Using
-  [`fermion_operator`](@ref) with a JW-bearing operator on these bases now
-  raises a loud error rather than returning a silently wrong matrix.
+- Fermionic reflection and particle-hole symmetry sectors
 - 2D / 3D fermion lattices via [`AbelianBasis`](@ref). The Jordan-Wigner
   string does not commute with arbitrary lattice permutations, so
   [`fermion_operator`](@ref) on an `AbelianBasis` is rejected. A
   fermion-aware lattice basis is future work.
 - Operator-string parsing for ≥ 4-fermion products (e.g. `"++--"` in one
-  call); build these by composing two-fermion or `"nn"` operators
+  call); see [composing operators across sectors](#Composing-operators-across-sectors)
 - Majorana operators `"x"`, `"y"`
 - Right-string JW convention

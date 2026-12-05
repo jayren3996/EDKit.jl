@@ -27,22 +27,17 @@ The typical use cases are:
 - any situation where you already have a matrix-free `Operator` and want to
   reuse it for dynamics.
 
-## Why It Belongs In EDKit
+## Reusing the Hamiltonian action
 
-The rest of EDKit is built around a simple workflow:
+Pass the local `Operator` directly to `timeevolve`. At the beginning of an
+evolution EDKit prepares its matrix-free action once. Every Lanczos step,
+basis extension and restart in that evolution reuses it. If you previously
+called `sparse!(H)`, the solver uses that explicit CSC snapshot.
 
-1. describe local terms,
-2. choose a basis,
-3. build an `Operator`,
-4. reuse that same operator for whichever numerical task you need.
-
-Until now, that last step has covered dense/sparse conversion, matrix-free
-application, diagonalization, entanglement diagnostics, and Lindblad-style
-evolution. Closed-system real-time dynamics is the natural missing piece.
-[`timeevolve`](@ref) consumes exactly the `Operator` objects you already build
-with [`operator`](../manual/operators.md) or
-[`trans_inv_operator`](../manual/operators.md), in whichever basis you chose,
-and it never requires you to materialize `Array(H)` or `sparse(H)` first.
+To reuse the same preparation across independent initial states or several
+solver calls, keep `A = matrixfree(H)` and pass `A` to each call. Build a
+fresh action and evolution cache after changing the Hamiltonian. See
+[Operators](operators.md) for the storage costs and supported bases.
 
 ## Public API
 
@@ -70,12 +65,14 @@ EDKit `Operator`, an `AbstractMatrix`, a `SparseMatrixCSC`, or a
 exists; the plain matrix paths are convenient for tests and small-system
 validation.
 
-The single-time form returns `exp(-i t H) ψ₀`. The multi-time form takes a
-**sorted** vector of times and returns a matrix whose `k`-th column is the
-state at `ts[k]`. A single Krylov basis serves as many requested times as
-possible before the adaptive controller decides to restart or extend.
+The single-time form returns `exp(-i t H) ψ₀` for positive or negative `t`.
+The multi-time form accepts times that share a direction from zero and returns
+a matrix whose `k`-th column is the state at `ts[k]`. It visits the requested
+times in order of increasing `abs(t)` and writes the results in caller order.
+For the stateful `timeevolve!(out, cache, ts)` form, pass times in evolution
+order, closest to the last served time first.
 
-Pass `return_diagnostics = true` to the multi-time form (or inspect
+Pass `return_diagnostics = true` to either `timeevolve` form (or inspect
 `cache.diagnostics` directly) to see how many basis builds, restarts, and
 Hamiltonian applications were used. The diagnostics structure is
 [`KrylovEvolutionDiagnostics`](@ref).
@@ -130,15 +127,17 @@ demanding problems.
 
 The most important controls are:
 
-- `tol`            — the defect-monitor threshold that decides whether the
-  current basis remains valid over a candidate interval. Smaller `tol` means
-  earlier restarts and more accurate propagation. Default `1e-10`.
+- `tol`            — tolerance for the sampled time-integrated defect, relative
+  to the anchor-state norm. Default `1e-10`.
 - `m_init`         — the starting Lanczos dimension. Default `30`. A larger
   value builds a fatter reduced model up front, which amortizes better across
   long output windows but costs more matrix-free applications at build time.
 - `m_max`          — the largest Lanczos dimension the cache will ever reach
   before restarting. Default `60`. For very stiff problems a larger `m_max`
   can help reuse survive longer.
+- `reuse_basis`    — retain the basis across requested outputs by default.
+  With `false`, each new distinct output time starts from a fresh basis at
+  the previous output.
 - `extend_basis`   — if `true` (default), the cache tries to add more Lanczos
   vectors in place before giving up on the current anchor.
 - `extend_step`    — how many vectors to add per in-place extension. Default
@@ -150,10 +149,11 @@ The most important controls are:
   explicitly want a normalized output (e.g. for plotting) and never as a
   substitute for tightening `tol`.
 
-Operationally, `tol` is the main knob you should touch. It roughly controls
-the worst-case local truncation error of the reduced model on each validated
-sub-interval. If your problem fails to converge at the default tolerance,
-tighten `tol` before you start pushing `m_init` and `m_max`.
+The solver compares the sampled defect rate with `tol` divided by the requested
+duration from the current anchor. It retains that threshold across any restarts
+needed to reach the output, so shortening a step also reduces its share of the
+estimated error. Increasing `m_max` allows a larger basis when a run needs
+many restarts.
 
 ## Diagnostics
 
@@ -196,14 +196,9 @@ quick experiments on small matrices. They are not a replacement for
   tridiagonalization. Hermiticity is **not checked at runtime**: passing a
   non-Hermitian operator will silently produce meaningless output. There is
   no `hermitian` kwarg; the propagator is Hermitian-only by construction.
-- **Backward time evolution is not supported.** All requested times must be
-  non-negative, and a persistent `KrylovEvolutionCache` rejects any request
-  earlier than its last served time. The stateless `timeevolve(H, ψ0, ts)`
-  form accepts an unsorted `ts`, sorts it internally, and returns the
-  columns in the caller's original order; the stateful
-  `timeevolve!(out, cache, ts)` form requires `ts` to be sorted ascending so
-  the anchor cannot overshoot. Start a fresh cache if you need to evolve a
-  new state.
+- A persistent `KrylovEvolutionCache` follows the direction set by its first
+  nonzero time request. Use a separate cache for the opposite direction or
+  for a new initial state.
 - **Density-matrix / open-system evolution** is a different problem entirely;
   use [Lindblad Workflows](lindblad.md) for those.
 - **MPS/TEBD-based propagation** is available through the ITensor bridge; see
@@ -217,13 +212,11 @@ quick experiments on small matrices. They are not a replacement for
 The defect monitor is a trigonometric sum over the eigenvalues of the
 projected tridiagonal matrix, so its oscillation frequency is bounded by the
 spectral spread of that small matrix. The adaptive interval selector uses
-this bound: it picks the sample count so that the spacing resolves oscillations
-up to the Nyquist rate, with a safety factor of 4. A free early-exit also
-accepts the full candidate interval whenever the Lanczos boundary coefficient
-|β_m| is already below `tol`, since in that case the monitor cannot exceed
-`tol` anywhere. This densification keeps the sampled check robust on long
-intervals and wide-spectrum operators, where a naive fixed sample grid could
-miss narrow peaks between samples.
+this bound to choose the sample spacing, with a safety factor of 4. If the
+full interval would exceed the sampling budget, the controller shortens it
+while keeping that spacing. It can also accept the entire interval directly
+when its duration times `|β_m|` is within `tol`, using the bound
+`η_m(τ) ≤ |β_m|` for the normalized anchor state.
 
 If you suspect a specific problem is slipping through the monitor, the safest
 response is to tighten `tol`. You can also bump `nsample` as a fallback; the

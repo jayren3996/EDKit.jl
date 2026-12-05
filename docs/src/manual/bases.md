@@ -134,6 +134,24 @@ There is no separate 2D-only basis type here. A 2D symmetry-reduced basis is
 an `AbelianBasis` described by the site ordering and the symmetry permutations
 you choose for that lattice.
 
+### Translation momentum and constraints
+
+For both `basis(; L, k, a)` and `TranslationalBasis(; L, k, a)`, the active
+translation `T` moves site `j` to `mod1(j + a, L)`. Its eigenvalue in sector `k`
+is `exp(-2πim * k / (L ÷ a))`. Reflection sends this momentum to `-k`, so use
+`p` and `k` together only when `2k` is a multiple of `L ÷ a`.
+
+If you used `basis(; k=old_k)` with the previous convention, pass
+`k = mod(-old_k, L ÷ a)` to recover the same physical sector. The labels for
+`TranslationalBasis` and explicit `symmetries` tuples retain their conventions.
+
+With a constraint `f`, a symmetry-reduced basis retains an orbit only when
+all its configurations satisfy `f`. Use a symmetry-invariant predicate when
+you want the symmetry sectors to span the entire constrained Hilbert space.
+A fixed charge `N` can be combined with global digit inversion only at half
+filling, `2N == L * (base - 1)`. Inversion on only some sites does not preserve
+the full fixed-charge sector.
+
 ### Symmetry Tuple Format
 
 Each tuple is `(perm, q)` or `(perm, q, inv)`:

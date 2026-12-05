@@ -7,19 +7,20 @@
 A permutation network compiled from transpositions for applying a site
 permutation to an integer state.  Only used when `base=2`.
 
-Each layer is a pair `(mask, shift)` encoding a delta-swap: a single
-transposition of two bit positions separated by `shift`, with the lower
-position marked in `mask`.
+Each layer is a pair `(mask, shift)` encoding disjoint swaps between bit
+positions separated by `shift`. The mask marks the lower position of each
+swap.
 """
 struct BenesNetwork
     layers::Vector{Tuple{UInt64, Int}}   # (mask, shift) pairs
+    rotation::Int                        # right rotation in sites, or -1
 end
 
 """
     compile_benes(perm::Vector{Int}, L::Int)
 
 Compile a site permutation into a permutation network using transposition
-decomposition.  Each transposition becomes a delta-swap layer.
+decomposition. Disjoint transpositions with the same shift can share a layer.
 
 `perm[i] = j` means site `i` maps to site `j` (1-based).  In integer
 representation site `i` occupies bit `L-i` (big-endian, matching EDKit's
@@ -36,7 +37,8 @@ function compile_benes(perm::Vector{Int}, L::Int)
     end
 
     # Decompose into transpositions using selection-sort on the bit permutation
-    swaps = Tuple{Int,Int}[]  # ordered list of (lo, hi) transpositions
+    layers = Tuple{UInt64, Int}[]
+    last_swap = zeros(Int, L)  # last layer touching each bit
     current = collect(0:L-1)  # current[pos+1] = which original bit is at position pos
     where_is = collect(0:L-1)  # where_is[bit+1] = current position of original bit
 
@@ -51,7 +53,20 @@ function compile_benes(perm::Vector{Int}, L::Int)
         src_bit = inv_perm[dst+1]
         cur_pos = where_is[src_bit+1]
         if cur_pos != dst
-            push!(swaps, (min(dst, cur_pos), max(dst, cur_pos)))
+            lo, hi = minmax(dst, cur_pos)
+            shift = hi - lo
+            mask = UInt64(1) << lo
+            # Only swaps on disjoint bits can move ahead of previous swaps.
+            after = max(last_swap[lo+1], last_swap[hi+1])
+            layer = findnext(pair -> pair[2] == shift, layers, after + 1)
+            if isnothing(layer)
+                push!(layers, (mask, shift))
+                layer = length(layers)
+            else
+                layers[layer] = (layers[layer][1] | mask, shift)
+            end
+            last_swap[lo+1] = last_swap[hi+1] = layer
+
             other_bit = current[dst+1]
             current[dst+1], current[cur_pos+1] = current[cur_pos+1], current[dst+1]
             where_is[src_bit+1] = dst
@@ -59,16 +74,9 @@ function compile_benes(perm::Vector{Int}, L::Int)
         end
     end
 
-    # Each swap is a transposition that must be applied in order.
-    # Convert each into its own delta-swap layer.
-    layers = Tuple{UInt64, Int}[]
-    for (lo, hi) in swaps
-        shift = hi - lo
-        mask = UInt64(1) << lo
-        push!(layers, (mask, shift))
-    end
-
-    BenesNetwork(layers)
+    rotation = L == 0 ? 0 : perm[1] - 1
+    all(i -> perm[i] == mod1(i + rotation, L), eachindex(perm)) || (rotation = -1)
+    BenesNetwork(layers, rotation)
 end
 
 """
@@ -77,8 +85,8 @@ end
 Apply a compiled permutation network to an integer state, returning the permuted
 state.
 
-Uses the delta-swap technique: for each layer `(mask, shift)`, the bit pair at
-distance `shift` whose lower position is marked in `mask` is swapped.
+Uses the delta-swap technique: in each layer `(mask, shift)`, each bit marked
+in `mask` is swapped with the bit `shift` positions above it.
 """
 @inline function apply_benes(bn::BenesNetwork, state::UInt64, L::Int)
     @inbounds for (mask, shift) in bn.layers
@@ -200,6 +208,8 @@ struct AbelianOperator{Tp <: Number}
     s::Vector{Int}              # state counters (mutable odometer)
     g::Vector{Int}              # orders of each cyclic factor
     c::Vector{Vector{Tp}}       # phase tables
+    phase_steps::Vector{Int}    # numerators over the common phase denominator
+    phase_denominator::Int
     perm::Vector{Vector{Int}}   # permutation arrays (site i -> site perm[i])
     inv::Vector{BitVector}      # spin-inversion flags per generator
     benes::Vector{Union{Nothing, BenesNetwork}}  # compiled Benes networks
@@ -230,13 +240,15 @@ function AbelianOperator(order::Int, k::Integer, perm::Vector{Int}; inv=falses(l
     actual_order == order ||
         error("Generator order $order does not match actual action period $actual_order")
 
+    k = Int(mod(k, order))
+    divisor = gcd(k, order)
+    step, denominator = k ÷ divisor, order ÷ divisor
     c = if iszero(k)
         ones(order)
-    elseif 2k == order
+    elseif denominator == 2
         [iseven(j) ? 1 : -1 for j in 0:order-1]
     else
-        phase = 1im * 2π * k / order
-        [exp(phase * j) for j in 0:order-1]
+        [cispi(2.0 * mod(widemul(step, j), denominator) / denominator) for j in 0:order-1]
     end
     bn = L <= 64 ? compile_benes(perm, L) : nothing
 
@@ -250,7 +262,7 @@ function AbelianOperator(order::Int, k::Integer, perm::Vector{Int}; inv=falses(l
         end
     end
     benes_vec = Union{Nothing, BenesNetwork}[bn]
-    AbelianOperator([1], [order], [c], [perm], [inv_bv], benes_vec, [inv_mask])
+    AbelianOperator([1], [order], [c], [step], denominator, [perm], [inv_bv], benes_vec, [inv_mask])
 end
 #-------------------------------------------------------------------------------------------------------------------------
 """
@@ -259,8 +271,11 @@ end
 Form the direct-product combination of two commuting Abelian generators.
 """
 function +(g1::AbelianOperator, g2::AbelianOperator)
+    denominator = lcm(g1.phase_denominator, g2.phase_denominator)
+    steps1 = g1.phase_steps .* (denominator ÷ g1.phase_denominator)
+    steps2 = g2.phase_steps .* (denominator ÷ g2.phase_denominator)
     AbelianOperator(
-        [g1.s; g2.s], [g1.g; g2.g], [g1.c; g2.c],
+        [g1.s; g2.s], [g1.g; g2.g], [g1.c; g2.c], [steps1; steps2], denominator,
         [g1.perm; g2.perm], [g1.inv; g2.inv],
         [g1.benes; g2.benes], [g1.inv_masks; g2.inv_masks]
     )
@@ -281,7 +296,8 @@ end
 Return the current character phase associated with the internal group state of
 `g`.
 
-theta(s) = prod_j exp(i*k*s_j)
+For labels `k_j` and generator orders `g_j`, this is
+`prod_j exp(2πim * k_j * (s_j - 1) / g_j)`.
 """
 function phase(g::AbelianOperator)
     p = @inbounds g.c[1][g.s[1]]
@@ -289,6 +305,17 @@ function phase(g::AbelianOperator)
         p *= g.c[i][g.s[i]]
     end
     p
+end
+
+# The character is trivial on a stabilizer element exactly when the sum of
+# its phase numerators is zero modulo the common denominator.
+@inline function _phase_is_one(g::AbelianOperator)
+    isone(g.phase_denominator) && return true
+    numerator = widemul(0, 0)
+    @inbounds for i in eachindex(g.s)
+        numerator += widemul(g.s[i] - 1, g.phase_steps[i])
+    end
+    iszero(mod(numerator, g.phase_denominator))
 end
 #-------------------------------------------------------------------------------------------------------------------------
 """
@@ -315,7 +342,10 @@ that would otherwise duplicate the `perm` / `c` / `benes` vectors-of-vectors
 on every `mul!`/`mul`/`*` call for symmetry-reduced bases.
 """
 @inline function _shallow_workspace(g::AbelianOperator)
-    AbelianOperator(copy(g.s), g.g, g.c, g.perm, g.inv, g.benes, g.inv_masks)
+    AbelianOperator(
+        copy(g.s), g.g, g.c, g.phase_steps, g.phase_denominator,
+        g.perm, g.inv, g.benes, g.inv_masks
+    )
 end
 #-------------------------------------------------------------------------------------------------------------------------
 """
@@ -332,7 +362,7 @@ function apply_perm!(dgt::Vector, perm::Vector{Int})
     dgt
 end
 
-function apply_perm!(dgt::Vector, perm::Vector{Int}, tmp::Vector)
+function apply_perm!(dgt::AbstractVector, perm::Vector{Int}, tmp::Vector)
     copyto!(tmp, dgt)
     @inbounds for i in eachindex(perm)
         dgt[perm[i]] = tmp[i]
@@ -345,7 +375,7 @@ end
 
 Apply spin inversion (complement) to sites marked in `inv`.
 """
-function apply_inv!(dgt::Vector, inv::BitVector, base::Integer)
+function apply_inv!(dgt::AbstractVector, inv::BitVector, base::Integer)
     bm1 = base - 1
     @inbounds for i in eachindex(inv)
         if inv[i]
@@ -403,7 +433,8 @@ function check_min(dgt, g::AbelianOperator; base=2)
     check_min(dgt, g, similar(dgt); base)
 end
 
-function check_min(dgt, g::AbelianOperator, tmp; base=2)
+function check_min(dgt, g::AbelianOperator, tmp; base=2, f=nothing)
+    (isnothing(f) || f(dgt)) || return false, 0
     init!(g)
     I0 = index(dgt; base)
     N = 1
@@ -413,8 +444,10 @@ function check_min(dgt, g::AbelianOperator, tmp; base=2)
         if In < I0
             return false, 0
         elseif In == I0
-            abs(phase(g)-1) < 1e-14 || return false, 0
+            _phase_is_one(g) || return false, 0
             N += 1
+        elseif !isnothing(f) && !f(dgt)
+            return false, 0
         end
     end
     true, N
@@ -436,18 +469,31 @@ Returns:
 function shift_canonical!(dgt, g::AbelianOperator; base=2)
     init!(g)
     Im = index(dgt; base)
-    ms = g.s[:]
-    tmp = similar(dgt)
-    for _ in 1:order(g)
+    _shift_canonical!(dgt, g, similar(dgt), Im; base)
+end
+
+function _shift_canonical!(dgt, g, tmp, Im; base)
+    best_step = 0
+    for step in 1:order(g)
         _apply_group_action!(dgt, g, base, tmp)
         In = index(dgt; base)
         if In < Im
             Im = In
-            ms .= g.s
+            best_step = step
         end
     end
-    g.s .= ms
+    _set_group_step!(g, best_step)
     Im, g
+end
+
+
+# Decode a linear orbit step into the mixed-radix generator counters.
+@inline function _set_group_step!(g::AbelianOperator, step::Int)
+    @inbounds for i in eachindex(g.s)
+        step, digit = divrem(step, g.g[i])
+        g.s[i] = digit + 1
+    end
+    g
 end
 
 #-------------------------------------------------------------------------------------------------------------------------
@@ -463,7 +509,13 @@ Also applies spin inversion mask if present.
 @inline function _apply_generator_int(state::UInt64, g::AbelianOperator, gen_idx::Int, L::Int)
     bn = g.benes[gen_idx]
     if bn !== nothing
-        state = apply_benes(bn, state, L)
+        rotation = bn.rotation
+        if rotation >= 0
+            mask = (UInt64(1) << L) - UInt64(1)
+            state = ((state >> rotation) | (state << (L - rotation))) & mask
+        else
+            state = apply_benes(bn, state, L)
+        end
     else
         state = apply_perm_int(state, g.perm[gen_idx], L)
     end
@@ -479,7 +531,11 @@ Operates on 0-indexed UInt64 states, avoiding digit buffer allocation.
 
 Returns `(is_canonical::Bool, stabilizer_size::Int)`.
 """
-function check_min_int(state::UInt64, g::AbelianOperator, L::Int)
+function check_min_int(state::UInt64, g::AbelianOperator, L::Int, f=nothing, dgt=nothing)
+    if !isnothing(f)
+        change!(dgt, state + UInt64(1))
+        f(dgt) || return false, 0
+    end
     init!(g)
     s0 = state
     cur = s0
@@ -493,8 +549,11 @@ function check_min_int(state::UInt64, g::AbelianOperator, L::Int)
         if cur < s0
             return false, 0
         elseif cur == s0
-            abs(phase(g) - 1) < 1e-14 || return false, 0
+            _phase_is_one(g) || return false, 0
             N += 1
+        elseif !isnothing(f)
+            change!(dgt, cur + UInt64(1))
+            f(dgt) || return false, 0
         end
     end
     true, N
@@ -511,61 +570,29 @@ Returns `(min_state_1based::Int, g)` with `g.s` set to the canonicalizing elemen
 function shift_canonical_int(state::UInt64, g::AbelianOperator, L::Int)
     init!(g)
     best = state
-    ms = g.s[:]
+    best_step = 0
     cur = state
-    for _ in 1:order(g)
+    for step in 1:order(g)
         @inbounds for i in eachindex(g.s)
             cur = _apply_generator_int(cur, g, i, L)
             (g.s[i] = g.s[i] + 1) > g.g[i] ? (g.s[i] = 1) : break
         end
         if cur < best
             best = cur
-            ms .= g.s
+            best_step = step
         end
     end
-    g.s .= ms
+    _set_group_step!(g, best_step)
     Int(best) + 1, g  # Return 1-based index
 end
 
 #-------------------------------------------------------------------------------------------------------------------------
 # Gosper's Hack: enumerate integers with exactly N set bits
 #-------------------------------------------------------------------------------------------------------------------------
-"""
-    _gosper_next(state::UInt64)
-
-Return the next integer with the same number of set bits (Gosper's hack).
-Returns `UInt64(0)` with overflow when no more exist (caller must detect).
-"""
-@inline function _gosper_next(state::UInt64)
-    c = state & (-state)       # lowest set bit
-    r = state + c              # carry into next group
-    # (((r ^ state) >> 2) / c) | r  but using bit ops
-    diff = r ⊻ state
-    diff = (diff >> 2) ÷ c
-    r | diff
-end
-
-"""
-    _gosper_enumerate(L::Int, N::Int)
-
-Return a sorted vector of all 1-based indices whose 0-based representation
-has exactly `N` set bits among `L` bits.
-"""
+# Historical internal entry point; all bases use the typed enumerator.
 function _gosper_enumerate(L::Int, N::Int)
     L <= 62 || error("Gosper UInt64 enumeration stores Int indices and requires L <= 62, got L=$L")
-    N == 0 && return [1]  # only state 0 -> 1-based index 1
-    N == L && return [Int(UInt64(1) << L)]  # all bits set -> 2^L (1-based: 2^L - 1 + 1)
-
-    result = Int[]
-    sizehint!(result, binomial(L, N))
-
-    state = (UInt64(1) << N) - UInt64(1)  # smallest with N bits set
-    max_state = UInt64(1) << L
-    while state < max_state
-        push!(result, Int(state) + 1)  # 1-based
-        state = _gosper_next(state)
-    end
-    result
+    _binary_fixed_weight_indices(Int, L, N)
 end
 
 #-------------------------------------------------------------------------------------------------------------------------
@@ -600,167 +627,104 @@ _has_all_benes(G::AbelianOperator) = all(bn !== nothing for bn in G.benes)
 
 function AbelianBasis(
     dtype::DataType=Int64;
-    L::Integer, G::AbelianOperator, base::Integer=2, f=x->true,
+    L::Integer, G::AbelianOperator, base::Integer=2, f=nothing,
     N::Union{Nothing, Integer}=nothing,
-    alloc=1000, threaded::Bool=true
+    alloc::Integer=1000, threaded::Bool=true
 )
     _check_index_capacity(dtype, base, L)
-    Ng = order(G)
-
-    C = zeros(Ng)
-    for i in eachindex(C)
-        iszero(mod(Ng, i)) && (C[i] = sqrt(Ng * i))
+    all(perm -> length(perm) == L, G.perm) || error("Symmetry generators must act on $L sites")
+    if !isnothing(N)
+        for inversion in G.inv
+            any(inversion) || continue
+            all(inversion) || error("Inverting only a subset of sites does not preserve a fixed-charge sector")
+            2N == L * (base - 1) || error("Fixed charge N together with spin inversion requires half-filling (2N == L*(base-1))")
+        end
     end
 
-    # Guard (abelian-1): a spin-inversion symmetry together with a fixed charge N
-    # is only valid at half-filling. Off half-filling the inversion maps the N
-    # sector to the L-N sector, so the requested symmetry sector is empty.
-    if !isnothing(N) && any(any, G.inv) && 2 * N != L * (base - 1)
-        error(
-            "Fixed charge N together with a spin-inversion symmetry (e.g. `z`) is only " *
-            "valid at half-filling (2N == L*(base-1)). Got N=$N, L=$L, base=$base. " *
-            "Off half-filling the inversion maps the N sector to a different charge " *
-            "sector, so the requested symmetry sector is empty."
-        )
+    # Keep user predicates separate from the charge constraint: the enumeration
+    # already restricts the charge, and every orbit partner must satisfy f.
+    base = convert(dtype, base)
+    if isnothing(N)
+        candidates = one(dtype):base^L
+    elseif base == 2
+        candidates = _binary_fixed_weight_indices(dtype, L, L - N)
+    else
+        I, R = _abelian_select_bounded(f, G, L, L * (base - 1) - N, base, alloc)
+        return AbelianBasis(zeros(dtype, L), I, R, G, base)
     end
 
-    # Dispatch between construction paths
-    Ndigits = isnothing(N) ? nothing : L * (base - 1) - N
-    use_gosper = (base == 2 && Ndigits !== nothing && 0 <= Ndigits <= L)
-    use_int_path = (base == 2 && L <= 62 && _has_all_benes(G))
-
-    I, R = if use_gosper && use_int_path
-        # Path 1: Gosper + integer orbit search
-        candidates = _gosper_enumerate(L, Ndigits)
-        _abelian_select_int(f, G, L, candidates, C; threaded)
-    elseif use_gosper
-        # Path 2: Gosper + digit path
-        candidates = _gosper_enumerate(L, Ndigits)
-        _abelian_select_gosper(f, G, L, candidates, C; base, threaded)
-    elseif threaded
-        # Path 3: Full scan + digit path (threaded)
+    if threaded && Threads.nthreads() > 1 && length(candidates) > 1000
         nt = Threads.nthreads()
-        ni = dividerange(base^L, nt)
+        chunks = dividerange(length(candidates), nt)
         nI = Vector{Vector{dtype}}(undef, nt)
         nR = Vector{Vector{Float64}}(undef, nt)
         Threads.@threads for ti in 1:nt
-            nI[ti], nR[ti] = _abelian_select(f, deepcopy(G), L, ni[ti], C; base, alloc)
+            nI[ti], nR[ti] = _abelian_select(f, G, L, view(candidates, chunks[ti]), base, alloc)
         end
-        vcat(nI...), vcat(nR...)
+        I, R = vcat(nI...), vcat(nR...)
     else
-        _abelian_select(f, G, L, 1:base^L, C; base, alloc)
+        I, R = _abelian_select(f, G, L, candidates, base, alloc)
     end
-    AbelianBasis(zeros(dtype, L), convert(Vector{dtype}, I), R, G, convert(dtype, base))
+    AbelianBasis(zeros(dtype, L), I, R, G, base)
 end
 
-"""
-    _abelian_select_int(G, L, candidates, C; threaded=false)
-
-Integer-path basis selection using Benes networks.
-`candidates` is a sorted vector of 1-based indices.
-"""
-function _abelian_select_int(f, G::AbelianOperator, L::Int, candidates::Vector{Int}, C; threaded::Bool=false)
-    if threaded && length(candidates) > 1000
-        nt = Threads.nthreads()
-        chunk_size = cld(length(candidates), nt)
-        nI = Vector{Vector{Int}}(undef, nt)
-        nR = Vector{Vector{Float64}}(undef, nt)
-        Threads.@threads for ti in 1:nt
-            lo = (ti - 1) * chunk_size + 1
-            hi = min(ti * chunk_size, length(candidates))
-            lo > hi && (nI[ti] = Int[]; nR[ti] = Float64[]; continue)
-            let g_local = deepcopy(G), Is = Int[], Rs = Float64[], dgt = zeros(Int, L)
-                sizehint!(Is, hi - lo + 1)
-                sizehint!(Rs, hi - lo + 1)
-                for idx in lo:hi
-                    change!(dgt, candidates[idx]; base=Int(2))
-                    f(dgt) || continue
-                    state = UInt64(candidates[idx] - 1)
-                    Q, n = check_min_int(state, g_local, L)
-                    Q || continue
-                    push!(Is, candidates[idx])
-                    push!(Rs, C[n])
-                end
-                nI[ti] = Is
-                nR[ti] = Rs
-            end
-        end
-        vcat(nI...), vcat(nR...)
-    else
-        Is = Int[]
-        Rs = Float64[]
-        dgt = zeros(Int, L)
-        g_local = deepcopy(G)
-        for idx in candidates
-            change!(dgt, idx; base=Int(2))
-            f(dgt) || continue
-            state = UInt64(idx - 1)
-            Q, n = check_min_int(state, g_local, L)
-            Q || continue
-            push!(Is, idx)
-            push!(Rs, C[n])
-        end
-        Is, Rs
-    end
-end
-
-"""
-    _abelian_select_gosper(G, L, candidates, C; base=2, threaded=false)
-
-Gosper-based candidate list with digit-buffer orbit search.
-"""
-function _abelian_select_gosper(f, G::AbelianOperator, L::Int, candidates::Vector{Int}, C; base::Integer=2, threaded::Bool=false)
-    Is = Int[]
-    Rs = Float64[]
-    dgt = zeros(Int, L)
-    tmp = similar(dgt)
-    g_local = deepcopy(G)
-    for idx in candidates
-        change!(dgt, idx; base=Int(base))
-        f(dgt) || continue
-        Q, n = check_min(dgt, g_local, tmp; base=Int(base))
-        Q || continue
-        push!(Is, idx)
-        push!(Rs, C[n])
-    end
-    Is, Rs
-end
-
-"""
-    _abelian_select(f, G, L, rg, C; base=2, alloc=1000)
-
-Low-level worker that scans a range of product-state indices and selects
-canonical Abelian-orbit representatives.
-
-This helper is used by both the threaded and non-threaded [`AbelianBasis`](@ref)
-constructor paths.
-"""
-function _abelian_select(
-    f,
-    G,
-    L::Integer,
-    rg::UnitRange{T},
-    C;
-    base::Integer=2,
-    alloc::Integer=1000
-) where T <: Integer
+function _abelian_select(f, G::AbelianOperator, L::Integer, candidates, base::T, alloc) where T <: Integer
+    I, R = T[], Float64[]
+    sizehint!(I, min(alloc, length(candidates)))
+    sizehint!(R, min(alloc, length(candidates)))
     dgt = zeros(T, L)
-    tmp = similar(dgt)
-    Is = T[]
-    Rs = Float64[]
-    sizehint!(Is, alloc)
-    sizehint!(Rs, alloc)
-    for i in rg
-        change!(dgt, i; base)
-        f(dgt) || continue
-        Q, n = check_min(dgt, G, tmp; base)
-        Q || continue
-        push!(Is, i)
-        push!(Rs, C[n])
+    g = _shallow_workspace(G)
+    groupsize = order(G)
+    if base == 2 && L <= 62 && _has_all_benes(G)
+        for i in candidates
+            keep, stabilizer = check_min_int(UInt64(i - one(T)), g, Int(L), f, dgt)
+            keep || continue
+            push!(I, i)
+            push!(R, sqrt(Float64(groupsize) * stabilizer))
+        end
+    else
+        tmp = similar(dgt)
+        for i in candidates
+            change!(dgt, i; base)
+            keep, stabilizer = check_min(dgt, g, tmp; base, f)
+            keep || continue
+            push!(I, i)
+            push!(R, sqrt(Float64(groupsize) * stabilizer))
+        end
     end
-    Is, Rs
+    I, R
+end
+
+function _abelian_select_bounded(f, G::AbelianOperator, L::Integer, target::Integer, base::T, alloc) where T <: Integer
+    I, R = T[], Float64[]
+    sizehint!(I, alloc)
+    sizehint!(R, alloc)
+    dgt = zeros(T, L)
+    work, tmp = similar(dgt), similar(dgt)
+    g = _shallow_workspace(G)
+    groupsize = order(G)
+    _foreach_bounded_digits(dgt, target, base) do d
+        i = index(d; base)
+        copyto!(work, d)
+        keep, stabilizer = check_min(work, g, tmp; base, f)
+        if keep
+            push!(I, i)
+            push!(R, sqrt(Float64(groupsize) * stabilizer))
+        end
+    end
+    I, R
 end
 #-------------------------------------------------------------------------------------------------------------------------
+@inline function _pure_rotation(G::AbelianOperator)
+    length(G.g) == 1 || return -1
+    bn = G.benes[1]
+    !isnothing(bn) && iszero(G.inv_masks[1]) ? bn.rotation : -1
+end
+
+@inline function _abelian_index_workspace(B::AbelianBasis)
+    (_shallow_workspace(B.G), similar(B.dgt))
+end
+
 """
     index(B::AbelianBasis)
 
@@ -771,61 +735,33 @@ associated with the group element that maps the current digits to the canonical
 representative.
 """
 function index(B::AbelianBasis, dgt::AbstractVector)
-    index(B, dgt, _shallow_workspace(B.G))
+    index(B, dgt, _abelian_index_workspace(B))
 end
 
 function index(B::AbelianBasis, dgt::AbstractVector, G::AbelianOperator)
-    if B.B == 2 && length(dgt) <= 62 && _has_all_benes(G)
-        # Integer path for base=2
-        state = UInt64(0)
-        L = length(dgt)
-        @inbounds for i in 1:L
-            state = (state << 1) | UInt64(dgt[i])
-        end
-        Im, g = shift_canonical_int(state, G, L)
-        ind = binary_search(B.I, Im)
-        if iszero(ind)
-            return zero(eltype(B)), one(eltype(B.I))
-        else
-            return phase(g) * B.R[ind], ind
-        end
-    else
-        Im, g = shift_canonical!(dgt, G; base=B.B)
-        ind = binary_search(B.I, Im)
-        if iszero(ind)
-            return zero(eltype(B)), one(eltype(B.I))
-        else
-            return phase(g) * B.R[ind], ind
-        end
-    end
+    index(B, dgt, (G, nothing))
 end
-#-------------------------------------------------------------------------------------------------------------------------
-"""
-    schmidt(v, Ainds, b::AbelianBasis; B1=nothing, B2=nothing)
 
-Construct the Schmidt matrix of a state represented in an [`AbelianBasis`](@ref).
-
-Unlike onsite bases, each basis coefficient must be expanded over the entire
-Abelian orbit with the correct symmetry phase before it contributes to the
-bipartite decomposition.
-"""
-function schmidt(v::AbstractVector, Ainds::AbstractVector{<:Integer}, b::AbelianBasis; B1=nothing, B2=nothing)
-    dgt = similar(b.dgt)
-    tmp = similar(b.dgt)
-    g = _shallow_workspace(b.G)
-    R = b.R
-    S = schmidtmatrix(promote_type(eltype(v), eltype(b)), b, Ainds, B1, B2; dgt)
-    for i in eachindex(v)
-        init!(g)
-        change!(b, i, dgt)
-        val = v[i] / R[i]
-        addto!(S, val)
-        for _ in 2:order(g)
-            _apply_group_action!(dgt, g, b.B, tmp)
-            addto!(S, phase(g) * val)
-        end
+function index(B::AbelianBasis, dgt::AbstractVector, workspace::Tuple{AbelianOperator, Union{Nothing, Vector}})
+    G, tmp = workspace
+    rotation = _pure_rotation(G)
+    if rotation >= 0
+        I0 = index(dgt; base=B.B)
+        Im, step = _translation_canonical(I0, length(dgt), rotation, B.B, G.g[1])
+        coeff = G.c[1][step + 1]
+    elseif B.B == 2 && length(dgt) <= 62 && _has_all_benes(G)
+        state = UInt64(index(dgt; base=UInt64(2)) - UInt64(1))
+        Im, g = shift_canonical_int(state, G, length(dgt))
+        coeff = phase(g)
+    else
+        init!(G)
+        scratch = isnothing(tmp) ? similar(B.dgt) : tmp
+        Im, g = _shift_canonical!(dgt, G, scratch, index(dgt; base=B.B); base=B.B)
+        coeff = phase(g)
     end
-    S.M
+    ind = binary_search(B.I, Im)
+    iszero(ind) && return zero(eltype(B)), one(eltype(B.I))
+    coeff * B.R[ind], ind
 end
 #-------------------------------------------------------------------------------------------------------------------------
 export basis
@@ -837,10 +773,12 @@ EDKit.
 
 Keywords:
 - `L`: system size.
-- `f`: optional predicate used to impose additional local constraints.
+- `f`: optional predicate used to impose additional local constraints. A symmetry
+  orbit is retained only when every member satisfies `f`.
 - `base`: local Hilbert-space dimension.
 - `N`: fixed U(1)-like charge sector.
-- `k`: translation quantum number.
+- `k`: translation quantum number. The active right shift by `a` sites has
+  eigenvalue `exp(-2πim*k/(L÷a))`, as in [`TranslationalBasis`](@ref).
 - `a`: unit-cell length used together with `k`.
 - `p`: reflection-parity eigenvalue +/-1.
 - `z`: spin-flip eigenvalue +/-1.
@@ -861,8 +799,7 @@ Return value:
 Notes:
 - `k` and `p` are only simultaneously valid in the symmetry-compatible momentum
   sectors handled by the underlying basis implementation.
-- `N` and `z` are only compatible in the half-filling sector for spin-1/2
-  systems, mirroring the restrictions of the dedicated basis types.
+- `N` and `z` are only compatible at half filling (`2N == L*(base-1)`).
 - This is the most convenient user-facing entry point when you want to combine
   several commuting symmetries without manually choosing a concrete basis type.
 - The generators supplied through `symmetries` must be valid permutations of
@@ -902,28 +839,31 @@ function basis(
 
     gs = AbelianOperator[]
 
-    # Translation symmetry: cyclic shift by `a` sites
+    # Active translation sends the content of site i to i+a.
     if !isnothing(k)
-        perm_t = Vector{Int}(undef, L)
-        for i in 1:L
-            # circshift!(dgt, a) moves dgt[i] to dgt[mod1(i-a, L)]
-            # So site i's content goes to site mod1(i-a, L)
-            perm_t[i] = mod1(i - a, L)
+        0 < a <= L && iszero(mod(L, a)) || error("Unit-cell length a=$a is incompatible with L=$L")
+        len = L ÷ a
+        k = mod(k, len)
+        if !isnothing(p) && !(iszero(k) || 2k == len)
+            error("Momentum $k is incompatible with reflection parity for translation order $len")
         end
-        push!(gs, AbelianOperator(L÷a, k, perm_t))
+        perm_t = [mod1(i + a, L) for i in 1:L]
+        push!(gs, AbelianOperator(len, k, perm_t))
     end
 
     # Parity (reflection) symmetry: reverse!
     if !isnothing(p)
+        p in (-1, 1) || error("Reflection parity p must be +1 or -1")
         perm_p = Vector{Int}(undef, L)
         for i in 1:L
             perm_p[i] = L - i + 1
         end
-        push!(gs, AbelianOperator(2, isone(-p) ? 1 : 0, perm_p))
+        push!(gs, AbelianOperator(L == 1 ? 1 : 2, isone(-p) ? 1 : 0, perm_p))
     end
 
     # Spin-flip symmetry
     if !isnothing(z)
+        z in (-1, 1) || error("Spin-flip parity z must be +1 or -1")
         perm_z = collect(1:L)  # identity permutation
         inv_z = trues(L)       # invert all sites
         push!(gs, AbelianOperator(2, isone(-z) ? 1 : 0, perm_z; inv=inv_z))
@@ -972,12 +912,9 @@ function basis(
         isnothing(f) && isnothing(N) && return TensorBasis(;L, base)
         return ProjectedBasis(dtype; L, f, N, base, threaded)
     else
-        g = if isnothing(N)
-            isnothing(f) ? x -> true : f
-        else
-            num = L*(base-1)-N
-            isnothing(f) ? x -> (sum(x) == num) : x -> (sum(x) == num && f(x))
-        end
-        return AbelianBasis(dtype; L, G=sum(gs), base, f=g, N, threaded)
+        B = AbelianBasis(dtype; L, G=sum(gs), base, f, N, threaded)
+        # Reflection acts as identity on a one-site lattice.
+        L == 1 && p == -1 && (empty!(B.I); empty!(B.R))
+        return B
     end
 end

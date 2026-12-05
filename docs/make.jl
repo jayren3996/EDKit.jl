@@ -5,17 +5,22 @@ using ITensorMPS
 using LinearAlgebra
 using SparseArrays
 
-DocMeta.setdocmeta!(
-    EDKit,
-    :DocTestSetup,
-    :(using EDKit, ITensors, ITensorMPS, LinearAlgebra, SparseArrays),
-    recursive = true,
-)
+doc_modules = [EDKit, Base.get_extension(EDKit, :EDKitITensorsExt),
+               Base.get_extension(EDKit, :EDKitITensorMPSExt)]
+
+for mod in doc_modules
+    DocMeta.setdocmeta!(
+        mod,
+        :DocTestSetup,
+        :(using EDKit, ITensors, ITensorMPS, LinearAlgebra, SparseArrays),
+        recursive = true,
+    )
+end
 
 makedocs(
     sitename = "EDKit.jl",
     authors = "JayRen and contributors",
-    modules = [EDKit],
+    modules = doc_modules,
     checkdocs = :none,
     format = Documenter.HTML(
         prettyurls = get(ENV, "CI", "false") == "true",
@@ -41,6 +46,7 @@ makedocs(
         "Worked Examples" => [
             "Basic Workflows" => "examples/basic-workflows.md",
             "Symmetry Workflows" => "examples/symmetry-workflows.md",
+            "Longitudinal Structure Factor" => "examples/longitudinal-structure-factor.md",
             "Time Evolution Workflows" => "examples/time-evolution-workflows.md",
             "Tensor-Network Workflows" => "examples/tensor-network-workflows.md",
             "Open-System Workflows" => "examples/open-system-workflows.md",

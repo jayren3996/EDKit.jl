@@ -551,7 +551,7 @@ overflow. The largest 1-based index is `base^L`; some bases also store
 check itself never overflows.
 """
 function _check_index_capacity(dtype::DataType, base::Integer, L::Integer)
-    if big(base)^L >= typemax(dtype)
+    if dtype !== BigInt && big(base)^L >= typemax(dtype)
         error(
             "A base-$base system on $L sites needs 1-based indices up to $(big(base)^L), " *
             "which does not fit the index type $dtype (typemax = $(typemax(dtype))). " *
@@ -569,6 +569,11 @@ Call `body(dgt)` for every length-`length(dgt)` digit string with entries in
 which is the fixed-charge enumeration for `base>2`.
 """
 function _foreach_bounded_digits(body::F, dgt::AbstractVector, target::Integer, base::Integer) where F
+    0 <= target <= length(dgt) * (base - 1) || return
+    if isempty(dgt)
+        iszero(target) && body(dgt)
+        return
+    end
     _rec_bounded_digits!(body, dgt, 1, target, base, length(dgt))
 end
 function _rec_bounded_digits!(body::F, dgt::AbstractVector, pos::Int, remaining::Integer, base::Integer, L::Int) where F
@@ -579,7 +584,8 @@ function _rec_bounded_digits!(body::F, dgt::AbstractVector, pos::Int, remaining:
         return
     end
     hi = min(base - 1, remaining)
-    lo = max(0, remaining - (L - pos) * (base - 1))
+    # Clamp the remaining capacity before subtracting to avoid unsigned underflow.
+    lo = remaining - min(remaining, (L - pos) * (base - 1))
     for d in lo:hi
         @inbounds dgt[pos] = d
         _rec_bounded_digits!(body, dgt, pos + 1, remaining - d, base, L)

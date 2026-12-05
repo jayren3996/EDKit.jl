@@ -65,6 +65,14 @@ end
     Z = [1.0 0; 0 -1]
     Id = Matrix{Float64}(I, 2, 2)
 
+    # The coefficient metric retains even zero and linearly dependent operators.
+    flat = conserved_operators(sqrt(5) * Z, [Z, 2Z, X, Y]; metric=:coefficients)
+    @test flat.values ≈ [0, 0, 20, 20] atol=1e-12
+    @test flat.rank == 4
+    @test flat.overlap ≈ I
+    @test flat.singular_values == ones(4)
+    @test size(flat.discarded) == (4, 0)
+
     # Rank is determined after scaling individual physical operators.
     scaled = conserved_operators(Z, [1e6 * Z, X])
     @test scaled.values ≈ [0, 4] atol=1e-12
@@ -131,4 +139,54 @@ end
     fit = eigenstate_operators([z, x], psi)
     @test fit.values ≈ [0, 0.25] atol=1e-12
     @test fit.residuals .^ 2 ≈ fit.values atol=1e-12
+end
+
+@testset "Operator-search numerical stability" begin
+    X = [0.0 1; 1 0]
+    Y = ComplexF64[0 -im; im 0]
+    Z = [1.0 0; 0 -1]
+    states = Matrix{Float64}(I, 2, 2)
+
+    # A change of energy zero keeps the commutator and operator metric fixed.
+    @test conserved_operators(X + 1e16I, [X + Z]).values ≈ [2.0]
+    shifted = conserved_operators(Z, [X + 1e16I])
+    @test only(shifted.commutator) ≈ 4.0
+    @test only(shifted.overlap) ≈ 1e32
+    @test only(shifted.values) ≈ 4e-32
+
+    # Integer entries must be promoted before the products in a commutator.
+    scale = 2^32
+    @test conserved_operators(scale * Int.(Z), [scale * Int.(X)]).values ≈ [4 * Float64(scale)^2]
+    energy = 2^60
+    @test conserved_operators([energy 0; 0 energy+1], [Int.(X)]).values ≈ [1.0]
+
+    # An exclusion can need a different representation from the candidates.
+    @test conserved_operators(Z, [Y, X]; exclude=[X]).values ≈ [4.0]
+    @test conserved_operators(Z, [X]; exclude=[Y]).excluded_rank == 0
+
+    # Normalizing weights must preserve a mixture even when their sum overflows.
+    @test eigenstate_operators([Z], states; objective=:mixture, weights=[1e308, 1e308]).values ≈ [1.0]
+    low_precision_weights = [nextfloat(Float16(0)), floatmax(Float16)]
+    ratio = Float64(low_precision_weights[1]) / low_precision_weights[2]
+    @test eigenstate_operators([Z], states; objective=:mixture, weights=low_precision_weights).values ≈
+          [4ratio / (1 + ratio)^2]
+
+    psi = [0.6, 0.8]
+    expected = 1 - abs2(dot(psi, X * psi))
+    @test only(covmat([X + 1e16I], psi)) ≈ expected
+    @test only(eigenstate_operators([X + 1e16I], psi).covariance) ≈ expected
+    basis = TensorBasis(L=1, base=2)
+    local_op = operator(X + 1e16I, [1], basis)
+    @test only(covmat([local_op], psi)) ≈ expected
+    @test only(covmat([Z + 1e8I], states)) ≈ 1.0
+    @test only(covmat([Z], states .* [2.0 3.0])) ≈ 0.25
+    @test only(covmat([Z + 1e8I], states .* sqrt.([0.5 1.5]))) ≈ 0.75
+
+    # A small coefficient can make an order-one contribution to the operator.
+    ops = [X, 2.0^40 * X + Z]
+    fit = qimsolve(ops, states[:, 1])
+    @test size(fit) == (2, 1)
+    recovered = sum(vec(fit) .* ops)
+    @test norm(recovered) > 0
+    @test norm(recovered - recovered[1, 1] * Z) < 1e-12 * norm(recovered)
 end

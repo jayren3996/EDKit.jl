@@ -11,14 +11,13 @@ The package is organized around a small number of central abstractions:
 - conversion helpers move between vectors, matrices, MPS/MPO objects, and
   symmetry-adapted coordinates.
 
-Most functionality is implemented in subsystem files under `src/Basis`,
-`src/ITensors`, and `src/algorithms`, but all public names are re-exported
-through this top-level module.
+Public names are available through this top-level module. Tensor-network
+methods load through package extensions with ITensors and ITensorMPS.
 """
 module EDKit
 
 using LinearAlgebra, SparseArrays, Random, Combinatorics
-using ITensors, ITensorMPS, LRUCache
+using LRUCache
 using KrylovKit: eigsolve
 
 import Base: +, -, *, /, Array, Vector, Matrix, size, length, eltype, digits, copy
@@ -43,6 +42,7 @@ include("LinearMap.jl")
 include("Schmidt.jl")
 include("Operator.jl")
 include("FermionOperator.jl")
+include("MatrixFree.jl")
 include("ToolKit.jl")
 
 include("algorithms/ConservedOperators.jl")
@@ -53,10 +53,8 @@ for file in sort(readdir("$(@__DIR__)/algorithms/"))
     end
 end
 
-for file in sort(readdir("$(@__DIR__)/ITensors/"))
-    if file[end-2:end] == ".jl"
-        include("$(@__DIR__)/ITensors/$file")
-    end
-end
+include("ITensors/Interface.jl")
+include("ITensors/ITensorsKit.jl")
+include("ITensors/PauliBasis.jl")
 
 end # module

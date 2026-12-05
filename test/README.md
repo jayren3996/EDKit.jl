@@ -7,10 +7,10 @@ This folder contains the current baseline test suite for `EDKit`.
 From the repository root, run:
 
 ```bash
-julia --project=. test/runtests.jl
+julia --threads=2 --project=. -e 'using Pkg; Pkg.test()'
 ```
 
-This uses the local package environment from the repository `Project.toml`.
+Pkg includes the optional ITensors and ITensorMPS dependencies in the test environment.
 
 ## Structure
 

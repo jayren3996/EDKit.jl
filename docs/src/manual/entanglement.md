@@ -60,13 +60,24 @@ Use the lower-level helpers when you want more control:
 
 - `α = 1` gives the von Neumann entropy,
 - `α = 0` gives the support-size variant used by the package,
-- other `α` values give Renyi entropies.
+- `α = Inf` gives the min-entropy `-log(maximum(p))` of the normalized retained probabilities,
+- other real orders use the retained support, including near `α = 1`.
+
+For dilute product-state sectors, `ent_S` and `ent_spec` compute the singular
+values using only subsystem configurations present in the basis. `ent_spec`
+includes the zeros of the full spectrum. `schmidt` and `rdm` retain their
+physical subsystem coordinates.
 
 ## Custom Subsystem Bases
 
 By default, `schmidt` interprets the `A` and `B` subsystems in full
-tensor-product bases. When you need something else, you can provide subsystem
-bases explicitly through `B1` and `B2`.
+tensor-product bases, with dimension one for an empty subsystem. The
+source basis may include fermionic momentum sectors and mixed local dimensions.
+
+Use `B1` and `B2` to take a block of the Schmidt matrix. If
+`E_A` and `E_B` embed the two subsystem bases into their product spaces,
+the block is `E_A' * S_full * conj(E_B)`. Its squared Frobenius norm
+gives the probability weight retained by both subsystem projections.
 
 This is useful when:
 
@@ -108,7 +119,9 @@ layer:
 - `ent_S(psi, b)` computes the entropy across bond `b`,
 - `ent_S!(psi, b)` is the in-place version that may move the orthogonality
   center,
-- `ent_specs!(psi, b)` returns the singular values at that cut,
+- `ent_specs(psi, b)` and `ent_specs!(psi, b)` return the squared Schmidt
+  singular values at that cut, which are the reduced density matrix
+  eigenvalues for a normalized MPS,
 - `ent_S(psi)` returns the full entropy profile along the chain.
 
 See [ITensor Workflows](itensors.md) for that side of the API.

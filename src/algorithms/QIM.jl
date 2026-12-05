@@ -14,25 +14,20 @@ where ρ = 1/N∑ₙ|vₙ⟩⟨vₙ|.
 
 Arguments:
 - `ol`: List of operators, represented by matrices or `Operator`s.
-- `V` : Target state represented by a vector, or target states represented by a matrix.
+- `v`: Target state represented by a vector, or target states represented by
+  matrix columns. Use unit-norm states for an equally weighted density matrix.
 
 Returns:
 - cm: (Symmetric real) matrix.
 
 Note:
-- The `½⟨{hᵢ,hⱼ}⟩` form requires each operator in `ol` to be **Hermitian**. The
-  implementation computes `Re⟨hᵢψ|hⱼψ⟩ − ⟨hᵢ⟩⟨hⱼ⟩`, which equals the documented
-  anticommutator covariance only for Hermitian `hᵢ`. Pass Hermitian operators.
+- The anticommutator formula assumes Hermitian operators. For a normalized
+  density matrix, the implementation uses a real Gram matrix of centered
+  operator actions.
 """
 function covmat(ol::AbstractVector, v::AbstractVecOrMat{<:Number})
-    n = length(ol)
-    vs = [oi * v for oi in ol]
-    am = [real(inner_product(v, vsi)) for vsi in vs]
-    cm = Matrix{Float64}(undef, n, n)
-    for i=1:n, j=i:n
-        cm[i, j] = real(inner_product(vs[i], vs[j])) - am[i] * am[j] 
-    end
-    Symmetric(cm)
+    R, means = _qim_problem(ol, v)
+    _qim_covariance(R, means)
 end
 #---------------------------------------------------------------------------------------------------
 export qimsolve
@@ -43,25 +38,47 @@ Solve the quantum inverse method problem for a list of operators `ol` and
 target state data `v` by finding the small-variance directions of the
 covariance matrix.
 
-Returns:
-- A simplified basis for the null or near-null space selected by `tol`.
+Returns orthonormal coefficient columns whose measured variance is at most
+`tol`. The target states have the same interpretation as in [`covmat`](@ref).
 """
 function qimsolve(ol::AbstractVector, v::AbstractVecOrMat{<:Number}; tol::Real=1e-7)
-    cm = covmat(ol, v)
-    e, v = eigen(cm)
-    pos = findfirst(x -> x > tol, e)
-    i = isnothing(pos) ? length(e) : pos - 1
-    v[:, 1:i] |> simplify
+    R, means = _qim_problem(ol, v)
+    isempty(ol) && return R
+    if !isnothing(means)
+        # The covariance formula for unnormalized data can be indefinite.
+        result = eigen(_qim_covariance(R, means))
+        return result.vectors[:, result.values .<= tol]
+    end
+    result = _search_results(R, _search_directions(R))
+    result.vectors[:, result.values .<= tol]
 end
 
-#---------------------------------------------------------------------------------------------------
-# Helper
-#---------------------------------------------------------------------------------------------------
-"""
-Inner product `⟨v₁|v₂⟩`, averaged over columns when matrices are supplied.
-"""
-function inner_product(v1::AbstractVecOrMat, v2::AbstractVecOrMat)
-    dot(v1, v2) / size(v1, 2)
+function _qim_problem(ol, v)
+    isempty(ol) && return zeros(0, 0), nothing
+    V = v isa AbstractVector ? reshape(v, :, 1) : v
+    P = Matrix{promote_type(Float64, eltype(V))}(V)
+    m = size(V, 2)
+    n = norm(P)
+    target = sqrt(m)
+    # The formula uses the supplied amplitudes, so unequal column norms
+    # contribute in proportion to their squares.
+    if m > 0 && isapprox(n, target; rtol=4eps(real(float(eltype(V)))))
+        P .*= target / n
+        residuals = _state_search_residuals(ol, P, fill(1 / m, m), :mixture; real_means=true)
+        return convert(Matrix{Float64}, _search_columns(residuals, true)), nothing
+    end
+    actions = [o * P for o in ol]
+    means = [real(dot(P, a)) / m for a in actions]
+    R = _search_columns(actions, true, inv(target))
+    return R, means
+end
+
+function _qim_covariance(R, means)
+    C = R' * R
+    if !isnothing(means)
+        C .-= means * means'
+    end
+    Symmetric(convert(Matrix{Float64}, C))
 end
 #---------------------------------------------------------------------------------------------------
 """

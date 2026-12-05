@@ -15,10 +15,12 @@
         states = [[1.0, 0.0], [0.0, 1.0], [1 / sqrt(2), 1 / sqrt(2)], [1.0, 0.0]]
         ψp = EDKit.productstate(s, states)
         @test norm(mps2vec(ψp) - kron(states...)) < 1e-12
+        @test mps2vec(EDKit.productstate(s[1:1], [[0.6, 0.8]])) ≈ [0.6, 0.8]
 
         mat = randn(ComplexF64, 4, 4)
         op = mat2op(mat, s[1], s[2])
         @test op2mat(op, s[1], s[2]) ≈ mat
+        @test op2mat(mat2op(sparse(mat), s[1], s[2]), s[1], s[2]) ≈ mat
     end
 
     @testset "Symmetry-Resolved mps2vec" begin
@@ -35,6 +37,10 @@
         v2 = randn(ComplexF64, size(B2, 1)) |> normalize
         ψ2 = vec2mps(P2 * v2, siteinds(B2.B, length(B2)))
         @test mps2vec(ψ2, B2) ≈ v2 atol = 1e-10
+
+        mixed = EDKit.productstate(siteinds(2, 2), [[0.0, 1.0], [0.0, 1.0]])
+        mixed[2] = im * mixed[2]
+        @test mps2vec(mixed, basis(L=2, N=0)) ≈ [im]
     end
 
     @testset "Pauli Basis Utilities" begin
@@ -67,6 +73,70 @@
         @test length(pmps) == 3
         @test length(mpo) == 3
         @test length(pmpo) == 3
+
+        ψ1 = vec2mps(ComplexF64[1, im] / sqrt(2), s[1:1])
+        @test mps2vec(mps2pmps(ψ1, ps[1:1])) ≈ [0.5, 0, 0.5, 0]
+    end
+
+    @testset "Pauli MPO sandwich map" begin
+        s = siteinds("S=1/2", 2)
+        ps = siteinds("Pauli", 2)
+        identity = MPO(s, "Id")
+        phased = copy(identity)
+        phased[1] = (1 + im) * phased[1]
+        phased[2] = phased[2] / (1 + im)
+        @test op2mat(prod(mpo2pmpo(phased, ps)), ps...) ≈ Matrix{Float64}(I, 16, 16)
+
+        raising = ComplexF64[0 1; 0 0]
+        for L in 1:2
+            ss, pp = s[1:L], ps[1:L]
+            h = L == 1 ? raising : kron(raising, Matrix{Float64}(I, 2, 2))
+            H = MPO(mat2op(h, ss...), ss)
+            actual = op2mat(prod(mpo2pmpo(H, pp)), pp...)
+            @test actual[:, 1] ≈ pauli_list(h * h')
+        end
+
+        h = random_matrix(4, 4; rng=stable_rng(112))
+        H = MPO(mat2op(h, s...), s)
+        l = linkind(H, 1)
+        lnew = sim(l)
+        gauge = Matrix{ComplexF64}(I, dim(l), dim(l))
+        gauge[1, 2] = 0.2 + 0.7im
+        gauge[2, 2] = 1.5 - 0.3im
+        H[1] *= ITensor(gauge, l, lnew)
+        H[2] *= ITensor(inv(gauge), lnew, l)
+        @test op2mat(prod(H), s...) ≈ h
+        expected = EDKit.pauli_op_mat(ρ -> h * ρ * h', 2)
+        @test op2mat(prod(mpo2pmpo(H, ps)), ps...) ≈ expected atol = 1e-10
+    end
+
+    @testset "Pauli-MPS Expectations" begin
+        Z = pauli(4)
+        @testset "One-site identity environment" begin
+            pmps = vec2mps([0.5, 0.0, 0.0, 0.5], siteinds("Pauli", 1))
+            @test EDKit.density_expect(pmps, 4) ≈ [1.0]
+            @test EDKit.density_expect(pmps, Z) ≈ [1.0]
+        end
+
+        ψ = vec2mps([0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0], siteinds(2, 3))
+        pmps = mps2pmps(ψ, siteinds("Pauli", 3))  # |010⟩
+        expected = [1.0, -1.0, 1.0]
+        @test EDKit.density_expect(pmps, 4) ≈ expected
+        @test EDKit.density_expect(pmps, Z) ≈ expected
+        @test EDKit.density_expect(pmps, pauli(1)) ≈ ones(3)
+        @test EDKit.density_expect(pmps, kron(Z, pauli(1))) ≈ expected[1:2]
+        @test EDKit.density_expect(pmps, 4; normalize=false) ≈ expected / 8
+        @test EDKit.density_expect(pmps, Z; normalize=false) ≈ expected / 8
+    end
+
+    @testset "MPS Entanglement Spectrum" begin
+        bell = [1.0, 0.0, 0.0, 1.0] / sqrt(2)
+        ψ = vec2mps(bell, siteinds(2, 2))
+        singular_values = ent_spec(bell, [1], TensorBasis(L=2))
+        @test singular_values ≈ fill(1 / sqrt(2), 2)
+        @test ent_specs(ψ, 1) ≈ singular_values .^ 2
+        @test ent_specs!(ψ, 1) ≈ singular_values .^ 2
+        @test ent_S(ψ, 1) ≈ log(2)
     end
 
     @testset "TEBD Smoke Tests" begin
@@ -81,6 +151,25 @@
         tebd_n!(ψ, idgates, reverse(idgates), cutoff = 1e-12, maxdim = 16)
         @test norm(mps2vec(ψ)) ≈ 1.0 atol = 1e-10
         @test abs(abs(dot(before, mps2vec(ψ))) - 1) < 1e-8
+    end
+
+    @testset "Full-chain TEBD sweep" begin
+        s = siteinds(2, 2)
+        v = ComplexF64[1, 0, 0, 0]
+        A = exp(-0.23im * Matrix(kron(pauli(2), pauli(2))))
+        B = exp(0.34im * Matrix(kron(pauli(4), pauli(2))))
+        ψ = vec2mps(v, s)
+        @test tebd_n!(ψ, [mat2op(A, s...)], [mat2op(B, s...)]; cutoff=0, maxdim=4) === ψ
+        @test mps2vec(ψ) ≈ B * A * v
+
+        ψ = vec2mps(v, s)
+        tebd_n!(ψ, [mat2op(A, s...)], [mat2op(B, s...)]; cutoff=0, maxdim=1)
+        @test dim(linkind(ψ, 1)) == 1
+        @test norm(mps2vec(ψ)) ≈ 1
+
+        ψ1 = vec2mps(ComplexF64[1, 0], s[1:1])
+        tebd_n!(ψ1, [mat2op(pauli(2), s[1])], [mat2op(pauli(4), s[1])])
+        @test mps2vec(ψ1) ≈ [0, -1]
     end
 end
 

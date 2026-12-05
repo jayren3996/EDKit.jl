@@ -39,8 +39,10 @@ end
 #-------------------------------------------------------------------------------------------------------------------------
 # LinearAlgebra
 #-------------------------------------------------------------------------------------------------------------------------
+_expm_scale(nrm) = nrm > 0.5 ? ceil(Int, log2(nrm)) + 1 : 0
+
 """
-    expm(A, order::Integer=10)
+    expm(A; order::Integer=10)
 
 Approximate `exp(A)` using a truncated Taylor expansion of the given order.
 
@@ -52,8 +54,8 @@ Returns:
 - An approximation to the matrix exponential of `A`.
 """
 function expm(A; order::Integer=10)
-    nrm = opnorm(A, 1)
-    s = nrm > 0.5 ? ceil(Int, log2(nrm)) + 1 : 0
+    order > 0 || throw(ArgumentError("order must be positive."))
+    s = _expm_scale(opnorm(A, 1))
     B = A / (2.0^s)
     mat = I + B / order
     k = order - 1
@@ -72,16 +74,35 @@ end
 """
     expv(A, v::AbstractVecOrMat; order=10, λ=1)
 
-Approximate `exp(λA) * v` using a truncated Taylor expansion.
-
-This avoids explicitly constructing `exp(λA)` and is useful for quick tests or
-small problems.
-
-Returns:
-- An approximation to the action of `exp(λA)` on `v`.
+Approximate `exp(λA) * v` with repeated applications of a scaled, fixed-order
+Taylor polynomial. The computation uses matrix-vector or matrix-block products
+and work arrays shaped like `v`. It requires the 1-norm of `A` for scaling.
+For Hamiltonian propagation with adaptive error control, use [`timeevolve`](@ref).
 """
 function expv(A, v::AbstractVecOrMat; order::Integer=10, λ::Number=1)
-    expm(λ * A; order=order) * v
+    order > 0 || throw(ArgumentError("order must be positive."))
+    n = LinearAlgebra.checksquare(A)
+    n == size(v, 1) || throw(DimensionMismatch("Expected $n rows in v; got $(size(v, 1))."))
+    T = promote_type(Float64, eltype(A), eltype(v), typeof(λ))
+    result = Array{T}(v)
+    (iszero(λ) || isempty(result)) && return result
+
+    scale = _expm_scale(abs(λ) * opnorm(A, 1))
+    scale < 8 * sizeof(Int) - 1 ||
+        throw(ArgumentError("The exponential action requires too many Taylor steps."))
+    steps = one(Int) << scale
+    h = T(λ) / steps
+    term = similar(result)
+    next_term = similar(result)
+    for _ in 1:steps
+        copyto!(term, result)
+        for j in 1:order
+            mul!(next_term, A, term, h / j, zero(h))
+            result .+= next_term
+            term, next_term = next_term, term
+        end
+    end
+    result
 end
 
 #-----------------------------------------------------------------------------------------------------
@@ -89,25 +110,39 @@ end
 #-----------------------------------------------------------------------------------------------------
 export productstate
 """
-    productstate(v::AbstractVector{<:Integer}, B::AbstractBasis)
+    productstate(v::AbstractVector{<:Integer}, B::AbstractBasis; normalize=true)
 
-Construct the basis vector corresponding to the product configuration `v`.
+Project the product configuration `v` onto basis `B`. The digits of `v`
+are local state labels and must start at zero.
 
-`v` is a digit representation of local states in base `B.B`, for example
-`[0, 1, 0, 1]` for a spin-1/2 chain. The returned vector lives in the Hilbert
-space defined by `B`, so this works for tensor-product, projected, and
-symmetry-reduced bases alike.
+By default, return the normalized projection, preserving its sector phase.
+A configuration with zero projection raises an error. With
+`normalize=false`, return the physical projection `E' * |v⟩`, where `E`
+embeds `B` into the full product space. The squared norm then gives the sector
+weight, including zero for excluded configurations.
 """
-function productstate(v::AbstractVector{<:Integer}, B::AbstractBasis)
+function productstate(v::AbstractVector{<:Integer}, B::AbstractBasis; normalize::Bool=true)
     length(v) == length(B.dgt) ||
-        error("Configuration length $(length(v)) does not match basis length $(length(B.dgt)).")
-    dgt = collect(v)                       # local buffer: thread-safe, no shared-state mutation
-    c, I = index(B, dgt)
-    iszero(c) &&
-        error("Product configuration $(collect(Int, v)) is not contained in the sector spanned by the basis.")
-    T = eltype(B)
-    T <: Integer && (T = Float64)          # state vectors should be floating-point; keeps onsite output Float64
-    s = zeros(T, size(B, 1))
-    s[I] = c                               # keep the orbit phase / normalization coefficient
+        throw(DimensionMismatch("Configuration length $(length(v)) does not match basis length $(length(B.dgt))."))
+    _check_product_digits(v, B.B)
+    dgt = similar(B.dgt)
+    dgt .= v
+    coeff, row = _projected_amplitude(B, dgt)
+    s = zeros(float(eltype(B)), size(B, 1))
+    if iszero(coeff)
+        normalize && error("Product configuration $(collect(v)) has zero projection in the requested sector.")
+    else
+        s[row] = normalize ? coeff / abs(coeff) : coeff
+    end
     s
+end
+
+function _check_product_digits(v, base::Integer)
+    all(d -> 0 <= d < base, v) ||
+        throw(ArgumentError("Product configuration digits must be in 0:$(base - 1)."))
+end
+
+function _check_product_digits(v, base::AbstractVector)
+    all(0 <= digit < dim for (digit, dim) in zip(v, base)) ||
+        throw(ArgumentError("Product configuration digits must fit the local dimensions."))
 end

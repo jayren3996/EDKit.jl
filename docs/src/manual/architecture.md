@@ -85,9 +85,9 @@ These are covered in [ITensor Workflows](itensors.md).
 
 Implementation files:
 
-- `src/ITensors/ITensorsKit.jl`
-- `src/ITensors/PauliBasis.jl`
-- `src/ITensors/TEBD.jl`
+- `src/ITensors/PauliBasis.jl` for the matrix-based Pauli algebra
+- `ext/EDKitITensorsExt/` for operator conversion, Pauli sites, and gate construction
+- `ext/EDKitITensorMPSExt/` for MPS/MPO conversion, diagnostics, and TEBD sweeps
 
 ### Lindblad And Quadratic Solvers
 

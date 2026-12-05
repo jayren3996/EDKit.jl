@@ -33,6 +33,13 @@ copy(b::ProjectedBasis) = ProjectedBasis(deepcopy(b.dgt), b.I, b.B)
 #-------------------------------------------------------------------------------------------------------------------------
 # Select basis vectors
 #-------------------------------------------------------------------------------------------------------------------------
+# Advance to the next integer with the same number of set bits (Gosper's hack).
+@inline function _gosper_next(state::Integer)
+    low = state & -state
+    carry = state + low
+    return (((carry ⊻ state) >> 2) ÷ low) | carry
+end
+
 function _binary_fixed_weight_indices(::Type{T}, L::Integer, n::Integer) where T <: Integer
     (0 <= n <= L) || return T[]
     if iszero(n)
@@ -46,9 +53,7 @@ function _binary_fixed_weight_indices(::Type{T}, L::Integer, n::Integer) where T
     sizehint!(out, binomial(L, n))
     while state < limit
         push!(out, state + one(T))
-        c = state & -state
-        r = state + c
-        state = (((r ⊻ state) >> 2) ÷ c) | r
+        state = _gosper_next(state)
     end
     out
 end

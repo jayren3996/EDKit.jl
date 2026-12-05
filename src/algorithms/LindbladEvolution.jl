@@ -57,6 +57,9 @@ end
 Matrix-free many-body Lindbladian acting on `vec(ρ)` while applying the
 generator internally on reshaped density-matrix views.
 
+Construction takes a snapshot of `H` and the jump operators. Treat the map's
+stored matrices as read-only because it caches the sum of `L' * L`.
+
 This is the low-level linear map consumed by [`LindbladArnoldiCache`](@ref).
 """
 struct LiouvillianMap{TH, TL, TD, T <: Number}
@@ -82,11 +85,17 @@ function LiouvillianMap(H::AbstractMatrix, jumps::AbstractVector{<:AbstractMatri
         size(L, 1) == d && size(L, 2) == d || error("LiouvillianMap: jump $j has incompatible size")
     end
 
+    H = copy(H)
+    jumps = isempty(jumps) ? collect(jumps) : map(copy, jumps)
     T = promote_type(ComplexF64, eltype(H), map(eltype, jumps)...)
     D = if isempty(jumps)
         issparse(H) ? spzeros(T, d, d) : zeros(T, d, d)
     else
-        mapreduce(L -> adjoint(L) * L, +, jumps)
+        mapreduce(L -> begin
+            S = eltype(L) <: Real ? real(T) : T
+            F = eltype(L) === S ? L : S.(L)
+            F' * F
+        end, +, jumps)
     end
     LiouvillianMap{typeof(H), eltype(jumps), typeof(D), T}(H, collect(jumps), D, d)
 end
@@ -111,8 +120,8 @@ end
     acc
 end
 
-function _liouvillian_apply!(y::AbstractVector, A::LiouvillianMap{TH, TL, TD, T},
-                             x::AbstractVector, ws::_LiouvillianWorkspace{T}) where {TH, TL, TD, T}
+function _liouvillian_apply!(y::AbstractVector, A::LiouvillianMap,
+                             x::AbstractVector, ws::_LiouvillianWorkspace{T}) where {T}
     X, tmp1, tmp2 = ws.X, ws.tmp1, ws.tmp2
     copyto!(vec(X), x)
     Y = reshape(y, A.dim, A.dim)
@@ -154,7 +163,8 @@ end
 # Steady state
 #---------------------------------------------------------------------------------------------------
 """
-    steadystate(A::LiouvillianMap; method=:auto, tol=1e-12, maxiter=300, howmany=2, v0=nothing)
+    steadystate(A::LiouvillianMap; method=:auto, tol=1e-12, maxiter=300,
+                howmany=2, v0=nothing, return_diagnostics=false)
     steadystate(lb::Lindblad; kwargs...)
     steadystate(H, jumps; kwargs...)
 
@@ -168,30 +178,44 @@ and returned as a [`DensityMatrix`](@ref) so it composes with
 [`expectation`](@ref), [`entropy`](@ref), and `normalize!`.
 
 # Methods
-- `:dense`  — assemble the full `d² × d²` generator and diagonalize. Exact;
-  chosen automatically when `d ≤ 16`.
+- `:dense`  — assemble and diagonalize the full `d² × d²` generator.
+  Chosen automatically when `d ≤ 16`.
 - `:krylov` — matrix-free Arnoldi (`KrylovKit.eigsolve`, `:LR`) driving the
   existing [`LiouvillianMap`](@ref); scales to large `d` where the dense
   generator is infeasible. Chosen automatically when `d > 16`.
 - `:auto`   — `:dense` for `d ≤ 16`, else `:krylov` (default).
 
 # Keyword arguments
-- `tol`     : Arnoldi convergence tolerance (`:krylov` only). Default `1e-12`.
+- `tol`     : tolerance for the relative steady-state residual and for Arnoldi
+  convergence when using `:krylov`. Default `1e-12`.
 - `maxiter` : maximum Arnoldi restarts (`:krylov` only). Default `300`.
 - `howmany` : eigenpairs requested near `0` (`:krylov`); the steady state is the
   one with the largest `|trace|`. Default `2`.
 - `v0`      : optional starting vector (`vec`-shaped); defaults to the maximally
   mixed state.
+- `return_diagnostics`: return `(ρ_ss, diagnostics)`. Diagnostics include the
+  selected `eigenvalue`, the Frobenius `residual_norm` of the returned matrix
+  after trace normalization and Hermitization, `relative_residual` given by
+  `norm(A * ρ_ss.ρ) / norm(ρ_ss.ρ)`, and `min_eigenvalue` of the returned
+  density matrix. `converged` requires that this relative residual meet `tol`,
+  that the matrix be positive semidefinite up to roundoff, and that the selected
+  Ritz pair converge in the Krylov solver. A warning accompanies a returned
+  estimate that fails these checks.
 
 !!! note
-    A unique steady state is assumed. If the `λ ≈ 0` eigenspace is degenerate
-    (e.g. pure dephasing), the returned matrix is the largest-trace member of
-    whatever basis the solver produces.
+    A unique steady state is assumed. The dense solver throws `ArgumentError`
+    if more than one eigenvalue lies within its numerical zero threshold or
+    if the candidate has a negative eigenvalue beyond roundoff. The Krylov
+    solver checks the returned candidate, and uniqueness remains a caller
+    assumption.
 """
 function steadystate(A::LiouvillianMap; method::Symbol=:auto, tol::Real=1e-12,
-                     maxiter::Integer=300, howmany::Integer=2, v0=nothing)
+                     maxiter::Integer=300, howmany::Integer=2, v0=nothing,
+                     return_diagnostics::Bool=false)
+    isfinite(tol) && tol ≥ 0 || throw(ArgumentError("steadystate: tol must be finite and nonnegative"))
     d = A.dim
-    T = complex(float(real(eltype(A))))
+    d > 0 || throw(ArgumentError("steadystate: the Hilbert space must be non-empty"))
+    T = eltype(A)
     use = method === :auto ? (d ≤ 16 ? :dense : :krylov) : method
     if use === :dense
         D = d^2
@@ -203,40 +227,54 @@ function steadystate(A::LiouvillianMap; method::Symbol=:auto, tol::Real=1e-12,
             e[k] = zero(T)
         end
         F = eigen(Lmat)
-        ρ = _select_steadystate(F.values, F.vectors, d)
+        # Resolve zero modes at the scale of the dense eigenproblem.
+        zero_tol = D * eps(real(T)) * opnorm(Lmat, 1)
+        nullity = count(λ -> abs(λ) ≤ zero_tol, F.values)
+        nullity ≤ 1 || throw(ArgumentError("steadystate: found $nullity numerically stationary eigenmodes; a unique steady state is required"))
+        best = argmin(abs.(F.values))
+        candidate = F.vectors[:, best]
+        eigenvalue = F.values[best]
+        eigenpair_converged = true
     elseif use === :krylov
         x0 = isnothing(v0) ? vec(Matrix{T}(I, d, d)) : Vector{T}(vec(v0))
         vals, vecs, info = eigsolve(x -> A * x, x0, howmany, :LR; tol=tol, maxiter=maxiter)
-        info.converged ≥ 1 || @warn "steadystate: KrylovKit did not fully converge" converged=info.converged normres=info.normres
-        V = reduce(hcat, vecs)
-        ρ = _select_steadystate(vals, V, d)
+        best = _select_steadystate(vals, vecs, d)
+        candidate = vecs[best]
+        eigenvalue = vals[best]
+        eigenpair_converged = info.normres[best] ≤ tol
     else
         throw(ArgumentError("steadystate: unknown method $method (use :auto, :dense, or :krylov)."))
     end
-    DensityMatrix(ρ)
+    ρ = reshape(candidate, d, d)
+    trace = tr(ρ)
+    abs(trace) > 1e-10 || throw(ArgumentError("steadystate: the selected eigenmode is traceless"))
+    ρ ./= trace
+    ρ .= (ρ .+ ρ') ./ 2
+    residual_norm = norm(A * ρ)
+    state_norm = norm(ρ)
+    relative_residual = residual_norm / state_norm
+    min_eigenvalue = eigmin(Hermitian(ρ))
+    positive = min_eigenvalue ≥ -100 * d * eps(real(T)) * state_norm
+    if use === :dense && !positive
+        throw(ArgumentError("steadystate: candidate violates positive semidefiniteness (minimum eigenvalue $min_eigenvalue, relative residual $relative_residual)"))
+    end
+    converged = eigenpair_converged && relative_residual ≤ tol && positive
+    converged || @warn "steadystate: selected state failed the convergence check" eigenvalue eigenpair_converged relative_residual min_eigenvalue tol
+    dm = DensityMatrix(ρ)
+    diagnostics = (; method=use, converged, eigenvalue, eigenpair_converged, residual_norm,
+                    relative_residual, min_eigenvalue)
+    return return_diagnostics ? (dm, diagnostics) : dm
 end
 
 steadystate(lb::Lindblad; kwargs...) = steadystate(LiouvillianMap(lb); kwargs...)
 steadystate(H::AbstractMatrix, jumps::AbstractVector{<:AbstractMatrix}; kwargs...) =
     steadystate(LiouvillianMap(H, jumps); kwargs...)
 
-# Among the eigenpairs, pick the λ ≈ 0 mode with the largest |trace| (the
-# physical, trace-ful steady state), then trace-normalize and Hermitize.
-function _select_steadystate(vals, vecs::AbstractMatrix, d::Integer)
-    λr = real.(vals)
-    λmax = maximum(λr)
-    cand = findall(≥(λmax - 1e-6), λr)
-    isempty(cand) && (cand = [argmax(λr)])
-    best, bestw = cand[1], -1.0
-    for i in cand
-        w = abs(tr(reshape(vecs[:, i], d, d)))
-        w > bestw && ((best, bestw) = (i, w))
-    end
-    bestw > 1e-10 || throw(ArgumentError("steadystate: the λ≈0 eigenmode is traceless; the steady state may be non-unique or absent."))
-    ρ = Matrix(reshape(vecs[:, best], d, d))
-    ρ ./= tr(ρ)
-    ρ .= (ρ .+ ρ') ./ 2
-    ρ
+# Among the candidate Ritz pairs, pick the mode with the largest |trace|.
+function _select_steadystate(vals, vecs, d::Integer)
+    λmax = maximum(real, vals)
+    cand = findall(λ -> real(λ) ≥ λmax - 1e-6, vals)
+    argmax(i -> abs(tr(reshape(vecs[i], d, d))), cand)
 end
 
 """
@@ -250,7 +288,7 @@ the vectorized density matrix, and reuses a cached complex-Schur reduced model
 until the Arnoldi defect monitor exceeds tolerance.
 
 # Keyword arguments
-- `tol`: defect-monitor tolerance. Default `1e-10`.
+- `tol`: tolerance for the sampled time-integrated defect estimate. Default `1e-10`.
 - `m_init`: initial Arnoldi dimension. Default `20`.
 - `m_max`: largest Arnoldi dimension before restart. Default `50`.
 - `extend_step`: Arnoldi vectors added per extension. Default `10`.
@@ -296,7 +334,7 @@ mutable struct LindbladArnoldiCache{TA, T <: Number, R <: Real}
     reduced_y::Vector{T}
     reduced_c::Vector{T}
     full_vec::Vector{T}
-    step_cache::Dict{UInt64, Matrix{T}}
+    step_cache::LRU{UInt64, Matrix{T}}
     liou_ws::_LiouvillianWorkspace{T}
 
     diagnostics::LindbladArnoldiDiagnostics
@@ -322,6 +360,7 @@ function LindbladArnoldiCache(
     m_init ≥ 1 || error("m_init must be ≥ 1")
     m_max ≥ m_init || error("m_max must be ≥ m_init")
     extend_step ≥ 1 || error("extend_step must be ≥ 1")
+    isfinite(tol) && tol ≥ 0 || error("tol must be finite and nonnegative")
     nsample ≥ 2 || error("nsample must be ≥ 2")
     bisect_iters ≥ 0 || error("bisect_iters must be ≥ 0")
 
@@ -347,7 +386,7 @@ function LindbladArnoldiCache(
         R(tol), Int(m_init), Int(m_max), Int(extend_step), Int(nsample), Int(bisect_iters),
         extend_basis, normalize_trace, record_min_eig,
         zeros(T, N), zeros(T, m_max), zeros(T, m_max), zeros(T, N),
-        Dict{UInt64, Matrix{T}}(), _LiouvillianWorkspace(T, d),
+        LRU{UInt64, Matrix{T}}(maxsize=16), _LiouvillianWorkspace(T, d),
         LindbladArnoldiDiagnostics(),
     )
 
@@ -391,19 +430,15 @@ function _arnoldi_build!(cache::LindbladArnoldiCache{TA, T, R}, m_target::Intege
             end
         end
 
-        hnext = norm(w)
-        Hred[j + 1, j] = T(hnext)
         cache.m = j
-
-        if hnext ≤ sqrt(eps(R)) * max(one(R), norm(@view(Hred[1:j, j])))
-            Hred[j + 1, j] = zero(T)
-            return true
-        end
+        # Only an exact breakdown or a complete basis has no frontier.
+        hnext = j == cache.N ? zero(R) : norm(w)
+        Hred[j + 1, j] = T(hnext)
+        iszero(hnext) && return true
 
         vjp1 = @view V[:, j + 1]
-        invh = inv(T(hnext))
         @inbounds @simd for k in eachindex(w)
-            vjp1[k] = w[k] * invh
+            vjp1[k] = w[k] / hnext
         end
     end
     return false
@@ -464,40 +499,38 @@ function _defect_monitor(cache::LindbladArnoldiCache, τ::Real)
     _defect_from_y(cache, y)
 end
 
-function _effective_nsample(cache::LindbladArnoldiCache, τ_try::Float64)
-    base_n = cache.nsample
-    cache.m ≤ 1 && return base_n
-    γ = opnorm(@view(cache.Hred[1:cache.m, 1:cache.m]), 1)
-    γ ≤ 0 && return base_n
-    n_eff = ceil(Int, 4 * γ * τ_try) + 1
-    clamp(max(base_n, n_eff), base_n, 513)
+function _resolved_interval(cache::LindbladArnoldiCache, τ_try::Float64)
+    m = cache.m
+    γ = opnorm(@view(cache.Hred[1:m, 1:m]), 1)
+    _sampled_interval(cache.nsample, 4 * γ, τ_try)
 end
 
-function _max_valid_interval(cache::LindbladArnoldiCache, τ_try::Real)
+function _max_valid_interval(cache::LindbladArnoldiCache, τ_try::Real, horizon::Real=abs(τ_try))
     τ_try > 0 || return 0.0
-    iszero(_boundary_coeff(cache)) && return Float64(τ_try)
+    boundary = abs(_boundary_coeff(cache))
+    iszero(boundary) && return Float64(τ_try)
+    rate_tol = cache.tol / horizon
+    cache.m == 1 && cache.norm_anchor * boundary > rate_tol && return 0.0
 
-    τf = Float64(τ_try)
-    n_eff = _effective_nsample(cache, τf)
+    # Shorten the interval if the sample budget cannot resolve its dynamics.
+    n_eff, τf = _resolved_interval(cache, Float64(τ_try))
     xs = range(0.0, τf, length=n_eff)
     y = @view cache.reduced_y[1:cache.m]
     tmp = @view cache.reduced_c[1:cache.m]
     copyto!(y, cache.schur_q1)
 
-    η0 = _defect_from_y(cache, y)
-    (!isfinite(η0) || η0 > cache.tol) && return 0.0
-
-    step_mat = n_eff > 1 ? _reduced_step_matrix(cache, step(xs)) : Matrix{eltype(cache.schur_T)}(I, cache.m, cache.m)
+    step_mat = _reduced_step_matrix(cache, step(xs))
     for k in 2:n_eff
         mul!(tmp, step_mat, y)
         copyto!(y, tmp)
         η = _defect_from_y(cache, y)
-        if !isfinite(η) || η > cache.tol
+        if !isfinite(η) || η > rate_tol
             τ_lo = Float64(xs[k - 1])
             τ_hi = Float64(xs[k])
             for _ in 1:cache.bisect_iters
                 τ_mid = 0.5 * (τ_lo + τ_hi)
-                if _defect_monitor(cache, τ_mid) > cache.tol
+                ηmid = _defect_monitor(cache, τ_mid)
+                if !isfinite(ηmid) || ηmid > rate_tol
                     τ_hi = τ_mid
                 else
                     τ_lo = τ_mid
@@ -549,6 +582,7 @@ end
 function _extend_basis!(cache::LindbladArnoldiCache)
     cache.extend_basis || return false
     cache.m < cache.m_max || return false
+    iszero(_boundary_coeff(cache)) && return false
     old_m = cache.m
     new_m = min(cache.m + cache.extend_step, cache.m_max)
     _arnoldi_build!(cache, new_m)
@@ -587,7 +621,7 @@ function _ensure_valid_up_to!(cache::LindbladArnoldiCache, τ_target::Real)
     τ_remaining ≤ 0 && return cache
 
     while true
-        τ_valid = _max_valid_interval(cache, τ_remaining)
+        τ_valid = _max_valid_interval(cache, τ_remaining, abs(τ_target))
         if τ_valid ≥ τ_remaining
             return cache
         end
@@ -596,11 +630,8 @@ function _ensure_valid_up_to!(cache::LindbladArnoldiCache, τ_target::Real)
             continue
         end
 
-        if τ_valid ≤ 0
-            if cache.m < cache.m_max && _extend_basis!(cache)
-                continue
-            end
-            error("LindbladArnoldiCache: basis at m=$(cache.m) is not valid at τ=0; consider increasing m_max or loosening tol")
+        if τ_valid ≤ 0 || cache.t_anchor + τ_valid == cache.t_anchor
+            error("LindbladArnoldiCache: basis at m=$(cache.m) cannot advance at the requested tolerance; consider increasing m_max or loosening tol")
         end
 
         push!(cache.diagnostics.accepted_intervals, τ_valid)
@@ -655,16 +686,9 @@ function lindblad_timeevolve(
 )
     any(<(0), ts) && error("lindblad_timeevolve: all times in ts must be non-negative; backward evolution is not supported")
     cache = LindbladArnoldiCache(A, dm; kwargs...)
-    perm = sortperm(ts)
-    ts_sorted = collect(Float64.(ts[perm]))
-    Tρ = DensityMatrix{eltype(cache.ρ_anchor)}
-    out_sorted = Vector{Tρ}(undef, length(ts_sorted))
-    for (i, t) in enumerate(ts_sorted)
-        out_sorted[i] = lindblad_timeevolve!(cache, t)
-    end
-    out = similar(out_sorted)
-    @inbounds for i in eachindex(perm)
-        out[perm[i]] = out_sorted[i]
+    out = Vector{DensityMatrix{eltype(cache.ρ_anchor)}}(undef, length(ts))
+    for i in sortperm(ts)
+        out[i] = lindblad_timeevolve!(cache, ts[i])
     end
     return return_diagnostics ? (out, cache.diagnostics) : out
 end
@@ -686,6 +710,7 @@ matrix at that time.
 """
 function lindblad_timeevolve!(cache::LindbladArnoldiCache, t::Real)
     tf = Float64(t)
+    isfinite(tf) || throw(ArgumentError("lindblad_timeevolve!: time must be finite"))
     tf < cache.t_latest && error("lindblad_timeevolve!: requested time $t precedes the last served time $(cache.t_latest); backward evolution is not supported")
     τ = tf - cache.t_anchor
     τ < 0 && error("lindblad_timeevolve!: requested time $t precedes anchor time $(cache.t_anchor)")

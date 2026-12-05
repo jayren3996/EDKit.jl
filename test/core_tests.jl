@@ -172,10 +172,35 @@
     @test isnan(meangapratio([0.0, 1.0]))
     @test meangapratio([0.0, 1.0, 3.0]) ≈ 0.5
 
-    # SPIN_CACHE is concretely typed so cache hits are type-stable.
-    @test valtype(EDKit.SPIN_CACHE) === SparseMatrixCSC{ComplexF64, Int}
-    @test spin("X") isa SparseMatrixCSC{ComplexF64, Int}
-    @test spin("xx") isa SparseMatrixCSC{ComplexF64, Int}
+    @test spin("X") isa SparseMatrixCSC{Float64, Int}
+    @test spin("xx") isa SparseMatrixCSC{Float64, Int}
+    @test spin("yy") isa SparseMatrixCSC{Float64, Int}
+    @test spin("Y") isa SparseMatrixCSC{ComplexF64, Int}
+    @test eltype(H) == Float64
+    @test eltype(trans_inv_operator(bond, 2, TranslationalBasis(L=L, k=1))) == ComplexF64
+    @test eltype(operator(spin((1im, "x")), [1], B)) == ComplexF64
+    real_cached = spin("zz")
+    real_cached.nzval .= 0
+    @test !iszero(spin("zz"))
+
+    @testset "Operator dimensions and matching coordinates" begin
+        h = operator("X", [1], TensorBasis(L=2))
+        @test Array(h + operator("Z", [1], TensorBasis(L=2))) ≈
+            Array(h) + Array(operator("Z", [1], TensorBasis(L=2)))
+        @test_throws ArgumentError h + operator("X", [1], TensorBasis(L=3))
+        @test_throws ArgumentError h - operator("X", [1], ProjectedBasis(L=2, N=1))
+        @test_throws DimensionMismatch h * zeros(3)
+        @test_throws DimensionMismatch h * zeros(3, 2)
+        @test_throws DimensionMismatch EDKit.mul(h, zeros(3))
+        @test_throws DimensionMismatch EDKit.mul(h, zeros(3, 2))
+        @test_throws DimensionMismatch mul!(zeros(3), h, zeros(4))
+        @test_throws DimensionMismatch mul!(zeros(4, 3), h, zeros(4, 2), 0, 1)
+        @test_throws DimensionMismatch addto!(zeros(3, 4), h)
+        @test_throws DimensionMismatch operator(ones(2, 3), [1], TensorBasis(L=2))
+        @test_throws ArgumentError operator(spin("x"), [3], TensorBasis(L=2))
+        @test_throws ArgumentError operator(spin("xx"), [1, 1], TensorBasis(L=2))
+    end
+
     @test Matrix(spin("X")) ≈ ComplexF64[0 1; 1 0]
     @test Matrix(spin("Y")) ≈ ComplexF64[0 -im; im 0]
     @test Matrix(spin("Z")) ≈ ComplexF64[1 0; 0 -1]

@@ -20,7 +20,15 @@ Suggested starting points:
 - `Symmetries/SectorCatalogue.ipynb`
 - `Lindblad/DissipativeXXChain.ipynb`
 
-Each script or notebook defaults to loading the local source tree:
+From the repository root, run the matrix-free ground-state and longitudinal
+structure-factor scripts with the project environment.
+
+```sh
+julia --project examples/Basic/GroundState.jl
+julia --project examples/Models/LongitudinalStructureFactor.jl
+```
+
+The notebooks default to loading the local source tree.
 
 ```julia
 const DEV = true

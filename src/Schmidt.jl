@@ -1,10 +1,10 @@
 #-------------------------------------------------------------------------------------------------------------------------
 """
-    SchmidtMatrix{Tm, Ta<:SubArray, Tb<:SubArray, Ti<:Integer}
+    SchmidtMatrix
 
 Struct that is used to construct the Schmidt matrix:
 
-`|Ψ⟩ = ∑ᵢⱼ Mᵢᵢ|ψᵢ⟩ ⊗ |ψⱼ⟩`
+`|Ψ⟩ = ∑ᵢⱼ Mᵢⱼ|ψᵢ⟩ ⊗ |ψⱼ⟩`
 
 Fields:
 - `M`: Schmidt matrix being accumulated.
@@ -13,7 +13,7 @@ Fields:
 - `B1`: basis used for subsystem `A`.
 - `B2`: basis used for subsystem `B`.
 """
-struct SchmidtMatrix{Tm <: Number, Ta <: SubArray, Tb <: SubArray, TB1 <: AbstractBasis, TB2 <: AbstractBasis, Td1 <: AbstractVector, Td2 <: AbstractVector}
+struct SchmidtMatrix{Tm <: Number, Ta <: SubArray, Tb <: SubArray, TB1 <: AbstractBasis, TB2 <: AbstractBasis, Td1 <: AbstractVector, Td2 <: AbstractVector, Tp1, Tp2}
     M::Matrix{Tm}
     A::Ta
     B::Tb
@@ -21,6 +21,8 @@ struct SchmidtMatrix{Tm <: Number, Ta <: SubArray, Tb <: SubArray, TB1 <: Abstra
     B2::TB2
     dgt1::Td1
     dgt2::Td2
+    projection1::Tp1
+    projection2::Tp2
 end
 #-------------------------------------------------------------------------------------------------------------------------
 """
@@ -42,28 +44,43 @@ Returns:
 # for scalar-base bases, a `MixedTensorBasis` carrying the per-site dimensions of
 # the selected sites for a mixed-dimension basis.
 _schmidt_subbasis(b::AbstractBasis, sites) = TensorBasis(L=length(sites), base=b.B)
-_schmidt_subbasis(b::MixedTensorBasis, sites) = MixedTensorBasis(dims=b.B[sites])
+_schmidt_subbasis(b::MixedTensorBasis, sites) =
+    isempty(sites) ? TensorBasis(L=0) : MixedTensorBasis(dims=b.B[sites])
+
+_cut_dims(base::Integer, sites) = base
+_cut_dims(base::AbstractVector, sites) = base[sites]
+
+function _checked_subbasis(sub::AbstractBasis, b::AbstractBasis, sites)
+    length(sub) == length(sites) ||
+        throw(ArgumentError("Schmidt subsystem basis has the wrong number of sites."))
+    isempty(sites) || _same_local_dims(sub.B, _cut_dims(b.B, sites)) ||
+        throw(ArgumentError("Schmidt subsystem basis has the wrong local dimensions."))
+    sub
+end
+
+function _check_schmidt_input(v, Ainds, b)
+    Base.require_one_based_indexing(v)
+    length(v) == size(b, 1) ||
+        throw(DimensionMismatch("Expected a vector of length $(size(b, 1)); got $(length(v))."))
+    all(i -> 1 <= i <= length(b), Ainds) ||
+        throw(ArgumentError("Schmidt subsystem sites must belong to 1:$(length(b))."))
+    allunique(Ainds) || throw(ArgumentError("Schmidt subsystem sites must be distinct."))
+    nothing
+end
 
 function schmidtmatrix(
     T::DataType, b::AbstractBasis, Ainds::AbstractVector{Ta},
     B1=nothing, B2=nothing;
     dgt::AbstractVector=b.dgt
 ) where Ta <: Integer
-    L = length(b)
-    Binds = Vector{Ta}(undef, L-length(Ainds))
-    P = 1
-    for i in range(one(Ta), stop=convert(Ta, L))
-        if !in(i, Ainds)
-            Binds[P] = i
-            P += 1
-        end
-    end
-    B1 = isnothing(B1) ? _schmidt_subbasis(b, Ainds) : B1
-    B2 = isnothing(B2) ? _schmidt_subbasis(b, Binds) : B2
-    M = zeros(T, size(B1, 1), size(B2, 1))
+    Binds = [i for i in 1:length(b) if i ∉ Ainds]
+    B1 = isnothing(B1) ? _schmidt_subbasis(b, Ainds) : _checked_subbasis(B1, b, Ainds)
+    B2 = isnothing(B2) ? _schmidt_subbasis(b, Binds) : _checked_subbasis(B2, b, Binds)
+    M = zeros(promote_type(T, eltype(B1), eltype(B2)), size(B1, 1), size(B2, 1))
     dgt1 = similar(B1.dgt)
     dgt2 = similar(B2.dgt)
-    SchmidtMatrix(M, view(dgt, Ainds), view(dgt, Binds), B1, B2, dgt1, dgt2)
+    SchmidtMatrix(M, view(dgt, Ainds), view(dgt, Binds), B1, B2, dgt1, dgt2,
+        _projection_workspace(B1), _projection_workspace(B2))
 end
 #-------------------------------------------------------------------------------------------------------------------------
 """
@@ -75,9 +92,12 @@ current subsystem digits stored in `S.A` and `S.B`.
 function addto!(S::SchmidtMatrix, val::Number)
     S.dgt1 .= S.A
     S.dgt2 .= S.B
-    _, ia = index(S.B1, S.dgt1)
-    _, ib = index(S.B2, S.dgt2)
-    S.M[ia, ib] += val
+    ca, ia = _projected_amplitude(S.B1, S.dgt1, S.projection1)
+    iszero(ca) && return nothing
+    cb, ib = _projected_amplitude(S.B2, S.dgt2, S.projection2)
+    iszero(cb) && return nothing
+    S.M[ia, ib] += ca * cb * val
+    nothing
 end
 
 #-------------------------------------------------------------------------------------------------------------------------
@@ -91,22 +111,50 @@ Compute the Schmidt singular values of a state across a bipartition.
 Returns:
 - The singular values of the Schmidt matrix produced by [`schmidt`](@ref).
 """
-ent_spec(v::AbstractVector, Aind::AbstractVector{<:Integer}, b::AbstractBasis) = svdvals(schmidt(v, Aind, b))
+ent_spec(v::AbstractVector, sites::AbstractVector{<:Integer}, b::AbstractBasis) =
+    svdvals(schmidt(v, sites, b))
+
+const _ProjectedProductBasis = Union{ProjectedBasis,SpinlessFermionBasis,SpinfulFermionBasis}
+ent_spec(v::AbstractVector, sites::AbstractVector{<:Integer}, b::_ProjectedProductBasis) =
+    _schmidt_values(v, sites, b, true)
+
+_schmidt_values(v, sites, b, pad) = ent_spec(v, sites, b)
+
+function _schmidt_values(v, sites, b::_ProjectedProductBasis, pad)
+    # In a dilute product basis most rows and columns vanish. In denser
+    # sectors the full matrix costs less than mapping every occupied entry.
+    length(v) <= div(b.B^length(b), 16) || return svdvals(schmidt(v, sites, b))
+    _check_schmidt_input(v, sites, b)
+    other = setdiff(1:length(b), sites)
+    dgt = similar(b.dgt)
+    rows = Dict{eltype(dgt),Int}()
+    cols = empty(rows)
+    indices = map(eachindex(v)) do i
+        change!(b, i, dgt)
+        r = get!(rows, index(dgt, sites; base=b.B), length(rows) + 1)
+        c = get!(cols, index(dgt, other; base=b.B), length(cols) + 1)
+        CartesianIndex(r, c)
+    end
+    M = zeros(promote_type(eltype(v), eltype(b)), length(rows), length(cols))
+    for (i, rc) in enumerate(indices)
+        M[rc] = v[i]
+    end
+    values = svdvals(M)
+    if pad
+        n = length(values)
+        resize!(values, b.B^min(length(sites), length(other)))
+        fill!(view(values, n+1:length(values)), 0)
+    end
+    values
+end
 #-------------------------------------------------------------------------------------------------------------------------
 """
 entropy(s::AbstractVector{<:Real}; α::Real=1, cutoff::Real=1e-20)
 
-Compute the entropy of Schmidt values.  
-
-Inputs:
--------
-- `s`     : Schmidt values.
-- `α`     : Renyi index.
-- `cutoff`: Cutoff of the Schmidt values. 
-
-Outputs:
---------
-- `S`: Entanglement entropy.
+Compute the entropy of Schmidt probabilities (squared singular values). Only
+probabilities above `cutoff` contribute. For orders other than one the
+retained probabilities are normalized. Infinite orders give the extrema of
+the retained surprisal, `-log(p)`.
 """
 function entropy(s::AbstractVector{<:Real}; α::Real=1, cutoff::Real=1e-20)
     if isone(α)
@@ -134,28 +182,35 @@ end
 Compute Renyi-0 entropy, that is, the log-support size.
 """
 function renyi_zero_entropy(s::AbstractVector{<:Real}; cutoff::Real=1e-20)
-    N = 0
-    for si in s
-        si > cutoff || continue
-        N += 1
-    end
-    iszero(N) ? 0.0 : log(N)
+    log(max(1, count(>(cutoff), s)))
 end
 #-------------------------------------------------------------------------------------------------------------------------
 """
 Compute the Renyi entropy of order `α` for a probability vector `s`.
 """
 function renyi_entropy(s::AbstractVector{<:Real}, α::Real; cutoff::Real=1e-20)
-    Z = 0.0
-    for si in s
-        si > cutoff && (Z += si)
+    isone(α) && return shannon_entropy(s; cutoff)
+    peak = maximum(x -> x > cutoff ? x : zero(x), s; init=0.0)
+    iszero(peak) && return 0.0
+    weight = sum(x -> x > cutoff ? x / peak : zero(peak), s)
+    anchor = α < 0 ? minimum(x for x in s if x > cutoff) : peak
+    log_anchor = log(anchor) - log(peak) - log(weight)
+    isinf(α) && return -log_anchor
+
+    δ = α < 0 ? float(α) - 1 : α - 1
+    if abs(δ) < 1/8
+        # Σp^(1+δ) = 1 + Σ p*expm1(δ log p), including for δ close to zero.
+        shift = zero(weight)
+        for x in s
+            x > cutoff || continue
+            p = (x / peak) / weight
+            iszero(p) || (shift += p * expm1(δ * log(p)))
+        end
+        return -log1p(shift) / δ
     end
-    iszero(Z) && return 0.0
-    acc = 0.0
-    for si in s
-        si > cutoff && (acc += (si / Z)^α)
-    end
-    log(acc) / (1 - α)
+    # Factor out the largest powered weight before exponentiating.
+    terms = sum(exp(α * (log(x) - log(anchor))) for x in s if x > cutoff)
+    -(α / δ) * log_anchor - log(terms) / δ
 end
 #-------------------------------------------------------------------------------------------------------------------------
 export ent_S
@@ -168,8 +223,8 @@ The singular values returned by [`ent_spec`](@ref) are squared into Schmidt
 probabilities before being passed to [`entropy`](@ref).
 """
 function ent_S(v::AbstractVector, Aind::AbstractVector{<:Integer}, b::AbstractBasis; α::Real=1, cutoff::Real=1e-20)
-    s = ent_spec(v, Aind, b) .^ 2
-    entropy(s, α=α, cutoff=cutoff)
+    s = _schmidt_values(v, Aind, b, false)
+    entropy(abs2.(s); α, cutoff)
 end
 #-------------------------------------------------------------------------------------------------------------------------
 """
@@ -180,8 +235,7 @@ system size `L`.
 """
 function ent_S(v::AbstractVector, Aind::AbstractVector{<:Integer}, L::Integer; α::Real=1, cutoff::Real=1e-20)
     b = TensorBasis(L=L, base=round(Int, length(v)^(1/L)))
-    s = ent_spec(v, Aind, b) .^ 2
-    entropy(s, α=α, cutoff=cutoff)
+    ent_S(v, Aind, b; α, cutoff)
 end
 #-------------------------------------------------------------------------------------------------------------------------
 export rdm
@@ -194,7 +248,9 @@ Reduced density matrix of subsystem `A` for the state `v` represented in basis
 
 Writing the Schmidt decomposition `|v⟩ = Sᵢⱼ |Aᵢ⟩|Bⱼ⟩` (see [`schmidt`](@ref)),
 the subsystem-`A` reduced density matrix is `ρ_A = S S†`. It is Hermitian,
-positive semidefinite, and has unit trace when `v` is normalized.
+positive semidefinite, and has unit trace for a normalized `v` with the default
+subsystem bases. Custom subsystem bases give a projected block whose trace is
+the weight retained by the two projections.
 
 Arguments:
 - `v`     : state vector in basis `b`.
@@ -202,9 +258,8 @@ Arguments:
 - `b`/`L` : the basis, or a system size `L` from which a [`TensorBasis`](@ref) is inferred.
 - `B1`,`B2` : optional subsystem bases forwarded to [`schmidt`](@ref).
 
-The matrix is expressed in subsystem `A`'s tensor-product basis (`Float64` for
-real-phase bases, `ComplexF64` for momentum sectors), so for a symmetry-reduced
-`b` the result is the physical RDM in the full local Hilbert space of `A`.
+By default the matrix is expressed in subsystem `A`'s full tensor-product basis.
+If `B1` is supplied, its coordinates are used for subsystem `A`.
 
 See also [`ent_S`](@ref), [`mutual_information`](@ref).
 """
@@ -259,32 +314,35 @@ end
 # Specific Bases
 #-------------------------------------------------------------------------------------------------------------------------
 """
-schmidt(v::AbstractVector, Ainds::AbstractVector{<:Integer}, b::AbstractOnsiteBasis)
+    schmidt(v::AbstractVector, Ainds::AbstractVector{<:Integer}, b::AbstractBasis; B1=nothing, B2=nothing)
 
-Schmidt decomposition of state `v`, with respect to given lattice bipartition.
+Construct the bipartite coefficient matrix of `v`, represented in basis `b`.
+The order of `Ainds` defines the product basis for subsystem `A`. Its
+complement, in ascending site order, defines subsystem `B`.
 
-Inputs:
--------
-- `v`    : State represented by a (abstract) vector. 
-- `Ainds`: List of indices in subsystem `A`, the remaining indices are regarded as subsystem `B`.
-- `b`    : Basis.
-
-Outputs:
---------
-- `S`: Matrix S in the decomposition: |v⟩ = Sᵢⱼ |Aᵢ⟩|Bⱼ⟩.
+Subsystems use their full tensor-product bases by default, including the
+one-dimensional basis of an empty subsystem. With optional subsystem bases
+`B1` and `B2`, the result is the projected block
+`E_A' * S_full * conj(E_B)`, where `E_A` and `E_B` are their physical
+embeddings. The block retains its physical weight without renormalization.
 """
-function _generic_onsite_schmidt(v::AbstractVector, Ainds::AbstractVector{<:Integer}, b::AbstractOnsiteBasis, B1, B2)
-    dgt = similar(b.dgt)
-    S = schmidtmatrix(eltype(v), b, Ainds, B1, B2; dgt)
-    for i = 1:length(v)
-        change!(b, i, dgt)
-        addto!(S, v[i])
-    end
-    S.M
+function schmidt(v::AbstractVector, Ainds::AbstractVector{<:Integer}, b::AbstractBasis; B1=nothing, B2=nothing)
+    _check_schmidt_input(v, Ainds, b)
+    _orbit_schmidt(v, Ainds, b, B1, B2)
 end
 
-function schmidt(v::AbstractVector, Ainds::AbstractVector{<:Integer}, b::AbstractOnsiteBasis; B1=nothing, B2=nothing)
-    _generic_onsite_schmidt(v, Ainds, b, B1, B2)
+function _orbit_schmidt(v::AbstractVector, Ainds::AbstractVector{<:Integer}, b::AbstractBasis, B1, B2)
+    dgt, workspace = _orbit_workspace(b)
+    T = promote_type(eltype(v), eltype(b))
+    S = schmidtmatrix(T, b, Ainds, B1, B2; dgt)
+    for i in eachindex(v)
+        coeff = v[i]
+        iszero(coeff) && continue
+        _foreach_orbit(b, i, dgt, workspace) do _, amplitude
+            addto!(S, coeff * amplitude)
+        end
+    end
+    S.M
 end
 #-------------------------------------------------------------------------------------------------------------------------
 """
@@ -296,8 +354,9 @@ instead of iterating over product states. Custom `B1` or `B2` arguments keep the
 generic onsite assembly path.
 """
 function schmidt(v::AbstractVector, Ainds::AbstractVector{<:Integer}, b::TensorBasis; B1=nothing, B2=nothing)
+    _check_schmidt_input(v, Ainds, b)
     if !isnothing(B1) || !isnothing(B2)
-        return _generic_onsite_schmidt(v, Ainds, b, B1, B2)
+        return _orbit_schmidt(v, Ainds, b, B1, B2)
     end
 
     L = length(b)
@@ -331,28 +390,6 @@ function _is_contiguous_site_block(Ainds::AbstractVector{<:Integer})
 end
 #-------------------------------------------------------------------------------------------------------------------------
 """
-Schmidt decomposition specialized to [`TranslationalBasis`](@ref).
-
-Each reduced-basis coefficient is expanded across the full translation orbit
-with the appropriate momentum phase before contributing to the bipartite matrix.
-"""
-function schmidt(v::AbstractVector, Ainds::AbstractVector{<:Integer}, b::TranslationalBasis; B1=nothing, B2=nothing)
-    dgt = similar(b.dgt)
-    R, phase = b.R, b.C[2]
-    S = schmidtmatrix(promote_type(eltype(v), eltype(b)), b, Ainds, B1, B2; dgt)
-    for i = 1:length(v)
-        change!(b, i, dgt)
-        val = v[i] / R[i]
-        for j in 1:length(dgt)÷b.A
-            addto!(S, val)
-            circshift!(dgt, b.A)
-            val *= phase
-        end
-    end
-    S.M
-end
-#-------------------------------------------------------------------------------------------------------------------------
-"""
     spinflip(v::AbstractVector{<:Integer}, base::Integer)
 
 Flip spins Sz on each site.
@@ -377,97 +414,4 @@ function spinflip!(v::AbstractVector{<:Integer}, base::Integer)
         v[i] = base - v[i]
     end
     v
-end
-#-------------------------------------------------------------------------------------------------------------------------
-"""
-Internal helper for Schmidt decomposition in bases that combine translation with
-an involutive discrete symmetry such as parity or spin flip.
-"""
-function parity_schmidt(parity!, v::AbstractVector, Ainds::AbstractVector{<:Integer}, b::AbstractTranslationalParityBasis;B1=nothing, B2=nothing)
-    dgt = similar(b.dgt)
-    R, phase = b.R, b.C[2]
-    S = schmidtmatrix(promote_type(eltype(v), eltype(b)), b, Ainds, B1, B2; dgt)
-    for i = 1:length(v)
-        change!(b, i, dgt)
-        val = v[i] / R[i]
-        for j in 1:length(dgt)÷b.A
-            addto!(S, val)
-            circshift!(dgt, b.A)
-            val *= phase
-        end
-        parity!(dgt)
-        val *= b.P
-        for j in 1:length(dgt)÷b.A
-            addto!(S, val)
-            circshift!(dgt, b.A)
-            val *= phase
-        end
-    end
-    S.M
-end
-#-------------------------------------------------------------------------------------------------------------------------
-schmidt(v, Ainds, b::TranslationParityBasis;B1=nothing, B2=nothing) = parity_schmidt(reverse!, v, Ainds, b; B1, B2)
-schmidt(v, Ainds, b::TranslationFlipBasis;B1=nothing, B2=nothing) = parity_schmidt(x -> spinflip!(x, b.B), v, Ainds, b; B1, B2)
-
-#-------------------------------------------------------------------------------------------------------------------------
-"""
-Schmidt decomposition specialized to [`FlipBasis`](@ref).
-"""
-function schmidt(v::AbstractVector, Ainds::AbstractVector{<:Integer}, b::FlipBasis; B1=nothing, B2=nothing)
-    dgt = similar(b.dgt)
-    R, phase = b.R, b.P
-    S = schmidtmatrix(promote_type(eltype(v), eltype(b)), b, Ainds, B1, B2; dgt)
-    for i = 1:length(v)
-        change!(b, i, dgt)
-        val = v[i] / R[i]
-        addto!(S, val)
-        spinflip!(dgt, b.B)
-        addto!(S, phase * val)
-    end
-    S.M
-end
-#-------------------------------------------------------------------------------------------------------------------------
-"""
-Schmidt decomposition specialized to [`ParityBasis`](@ref).
-"""
-function schmidt(v::AbstractVector, Ainds::AbstractVector{<:Integer}, b::ParityBasis; B1=nothing, B2=nothing)
-    dgt = similar(b.dgt)
-    R, phase = b.R, b.P
-    S = schmidtmatrix(promote_type(eltype(v), eltype(b)), b, Ainds, B1, B2; dgt)
-    for i = 1:length(v)
-        change!(b, i, dgt)
-        val = v[i] / R[i]
-        addto!(S, val)
-        reverse!(dgt)
-        addto!(S, phase * val)
-    end
-    S.M
-end
-#-------------------------------------------------------------------------------------------------------------------------
-"""
-Schmidt decomposition specialized to [`ParityFlipBasis`](@ref).
-"""
-function schmidt(v::AbstractVector, Ainds::AbstractVector{<:Integer}, b::ParityFlipBasis; B1=nothing, B2=nothing)
-    dgt = similar(b.dgt)
-    R, p1, p2 = b.R, b.P, b.Z
-    S = schmidtmatrix(promote_type(eltype(v), eltype(b)), b, Ainds, B1, B2; dgt)
-    for i = 1:length(v)
-        # (P,Z) = (0,0)
-        change!(b, i, dgt)
-        val = v[i] / R[i]
-        addto!(S, val)
-        # (P,Z) = (1,0)
-        reverse!(dgt)
-        val *= p1
-        addto!(S, val)
-        # (P,Z) = (1,1)
-        spinflip!(dgt, b.B)
-        val *= p2
-        addto!(S, val)
-        # (P,Z) = (0,1)
-        reverse!(dgt)
-        val *= p1
-        addto!(S, val)
-    end
-    S.M
 end

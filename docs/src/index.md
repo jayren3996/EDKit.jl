@@ -49,11 +49,14 @@ Or use the GitHub repository directly:
 pkg> add https://github.com/jayren3996/EDKit.jl
 ```
 
-Current package compat:
+EDKit requires Julia `1.10` or later. For tensor-network workflows, install the
+optional packages from the Julia package prompt.
 
-- Julia `1.10+`
-- `ITensors.jl` `0.7` to `0.9`
-- `ITensorMPS.jl` `0.3`
+```julia
+pkg> add ITensors ITensorMPS
+```
+
+EDKit supports ITensors `0.7` to `0.9` and ITensorMPS `0.3` to `0.4`.
 
 ## Choose A Path
 

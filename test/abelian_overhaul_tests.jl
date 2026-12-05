@@ -33,6 +33,16 @@ import EDKit: compile_benes, apply_benes, apply_perm_int, BenesNetwork,
             end
         end
 
+        @testset "Disjoint swaps with equal spacing share a layer" begin
+            L = 8
+            perm = [2, 1, 4, 3, 6, 5, 8, 7]
+            bn = compile_benes(perm, L)
+            @test length(bn.layers) == 1
+            for s in UInt64(0):UInt64(2^L - 1)
+                @test apply_benes(bn, s, L) == apply_perm_int(s, perm, L)
+            end
+        end
+
         @testset "Cyclic shift" begin
             for L in [4, 6, 8]
                 # Shift by 1: site i -> site mod1(i-1, L)
@@ -556,4 +566,95 @@ import EDKit: compile_benes, apply_benes, apply_perm_int, BenesNetwork,
         @info "2D 4x3 basis (N=$(L2÷2), kx=0, ky=0): $(round(t2, digits=3))s, dim=$(size(B2, 1))"
     end
 
+end
+
+@testset "Momentum convention and compatible constraints" begin
+    for (L, a, base) in ((7, 1, 2), (6, 2, 2), (6, 2, 3))
+        k = 1
+        N = L * (base - 1) - 1
+        perm = [mod1(j + a, L) for j in 1:L]
+        full = TensorBasis(; L, base)
+        digits = zeros(Int, L)
+        moved = [begin
+            change!(full, i, digits)
+            EDKit.index(circshift(digits, a); base)
+        end for i in 1:size(full, 1)]
+        for B in (basis(; L, N, k, a, base),
+                  TranslationalBasis(; L, N, k, a, base),
+                  basis(; L, N, base, symmetries=[(perm, k)]))
+            E = sector_embedding(B)
+            @test size(B, 1) == a
+            @test E[invperm(moved), :] ≈ cispi(-2k / (L ÷ a)) * E
+            @test E' * E ≈ I
+        end
+    end
+    @test_throws ErrorException basis(L=4, k=1, p=-1)
+    @test_throws ErrorException basis(L=6, a=2, k=1, p=1)
+    @test_throws ErrorException basis(L=6, k=0, a=4)
+    @test_throws ErrorException basis(L=4, z=0)
+    @test size(basis(L=1, p=-1), 1) == 0
+    @test size(basis(L=1, p=1), 1) == 2
+    @test_throws ErrorException basis(L=4, N=2, symmetries=[(1:4, 0, [true, false, false, false])])
+    for base in (2, 3)
+        f = dgt -> dgt[1] == 0
+        @test isempty(basis(; L=4, base, z=1, f).I)
+        @test isempty(basis(; L=4, base, k=0, z=1, f).I)
+        # Translation retains the all-zero orbit and any other complete orbit in f.
+        @test basis(; L=4, base, k=0, f).I == [1]
+        @test TranslationalBasis(; L=4, base, k=0, f).I == [1]
+        @test TranslationParityBasis(; L=4, base, k=0, p=1, f).I == [1]
+        @test isempty(TranslationFlipBasis(; L=4, base, k=0, p=1, f).I)
+    end
+end
+
+@testset "Fixed-charge Abelian enumeration" begin
+    for (dtype, L, base, N) in ((Int, 12, 3, 1), (Int128, 67, 2, 1))
+        fast = basis(dtype; L, base, N, k=1)
+        dedicated = TranslationalBasis(dtype; L, base, N, k=1)
+        @test fast.I == dedicated.I
+        @test fast.R ≈ dedicated.R
+        @test size(fast, 1) == 1
+    end
+    # A low-level constructor uses N itself to constrain the state set.
+    G = EDKit.AbelianOperator(4, 0, [2, 3, 4, 1])
+    @test EDKit.AbelianBasis(L=4, base=3, N=2, G=G).I == basis(L=4, base=3, N=2, k=0).I
+
+    L, base, N = 6, 3, 6
+    Tx = [2, 1, 4, 3, 6, 5]
+    Ty = [3, 4, 5, 6, 1, 2]
+    symmetries = [(Tx, 1), (Ty, 2)]
+    reference = basis(; L, base, N, symmetries)
+    @test size(reference, 1) == 22
+    for dtype in (UInt32, UInt64, UInt128)
+        sector = basis(dtype; L, base, N, symmetries)
+        @test sector.I == reference.I
+        @test sector.R == reference.R
+        @test basis(dtype; L, base, N).I == basis(; L, base, N).I
+        @test isempty(basis(dtype; L, base, N=13, symmetries).I)
+    end
+end
+
+@testset "Redundant lattice translations respect exact character relations" begin
+    Lx, Ly = 2, 7
+    L = Lx * Ly
+    sites = [(x, y) for y in 0:Ly-1 for x in 0:Lx-1]
+    translation(dx, dy) = [mod(x + dx, Lx) + Lx * mod(y + dy, Ly) + 1 for (x, y) in sites]
+    Tx, Ty, Txy = translation(1, 0), translation(0, 1), translation(1, 1)
+    # A one-unit charge defect can sit on any site, so the sector projector is
+    # the outer product of the normalized lattice plane wave with itself.
+    wave = [cispi(2 * (x / Lx + 2y / Ly)) / sqrt(L) for (x, y) in sites]
+    for base in (2, 3)
+        compatible = basis(; L, base, N=1, symmetries=[(Tx, 1), (Ty, 2), (Txy, 11)])
+        incompatible = basis(; L, base, N=1, symmetries=[(Tx, 1), (Ty, 2), (Txy, 10)])
+        @test size(compatible, 1) == 1
+        @test size(incompatible, 1) == 0
+        dgt = fill(base - 1, L)
+        amplitudes = map(1:L) do site
+            fill!(dgt, base - 1)
+            dgt[site] -= 1
+            coeff, _ = EDKit.index(compatible, dgt)
+            conj(coeff) / order(compatible)
+        end
+        @test amplitudes * amplitudes' ≈ wave * wave'
+    end
 end

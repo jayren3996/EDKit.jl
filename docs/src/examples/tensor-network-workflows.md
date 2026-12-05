@@ -19,6 +19,7 @@ psi_back = mps2vec(psi_mps)
 
 ```julia
 using EDKit, ITensors
+using ITensors.SiteTypes: siteinds
 
 L = 5
 ps = siteinds("Pauli", L)

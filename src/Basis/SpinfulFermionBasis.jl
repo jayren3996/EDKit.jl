@@ -47,18 +47,53 @@ Arguments:
       `(N₁, …, N_S)` (e.g. `(N↑, N↓)`), each in `0:L`.
 - `f`     : (Optional) predicate `f(dgt) -> Bool` on the `M = S·L`-mode
             occupation string, further restricting which states are kept.
-- `alloc`, `threaded`, `small_N` : forwarded to [`SpinlessFermionBasis`](@ref).
+- `nf`, `alloc`, `threaded`, `small_N` : same options as [`SpinlessFermionBasis`](@ref).
 """
 function SpinfulFermionBasis(dtype::DataType=Int64;
-    L::Integer, S::Integer=2, N=nothing, f=nothing, kwargs...,
+    L::Integer, S::Integer=2, N=nothing, f=nothing, nf::Union{Nothing, Real}=nothing,
+    alloc::Integer=1000, threaded::Bool=true, small_N::Bool=true,
 )
     L ≥ 1 || error("L=$L must be ≥ 1.")
     S ≥ 1 || error("S=$S must be ≥ 1.")
     M = S * L
     totalN, Nvec = _spinful_sector(N, S, L)
-    pred = _spinful_predicate(f, Nvec, L, S)
-    sub = SpinlessFermionBasis(dtype; L=M, N=totalN, f=pred, kwargs...)
-    SpinfulFermionBasis{dtype}(zeros(dtype, M), sub.I, sub.B, Int(L), Int(S))
+    base = convert(dtype, 2)
+    I = if !isnothing(Nvec) && small_N
+        isnothing(nf) || error("Specify either N or nf, not both.")
+        _check_index_capacity(dtype, base, M)
+        _species_fixed_weight_indices(dtype, L, Nvec, f)
+    else
+        pred = _spinful_predicate(f, Nvec, L, S)
+        SpinlessFermionBasis(dtype; L=M, N=totalN, f=pred, nf, alloc, threaded, small_N).I
+    end
+    SpinfulFermionBasis{dtype}(zeros(dtype, M), I, base, Int(L), Int(S))
+end
+
+function _species_fixed_weight_indices(::Type{T}, L::Integer, weights, f) where T <: Integer
+    blocks = [_binary_fixed_weight_indices(T, L, n) for n in weights]
+    indices = T[]
+    sizehint!(indices, prod(length, blocks))
+    dgt = isnothing(f) ? nothing : zeros(T, L * length(weights))
+    _append_species_indices!(indices, blocks, L, 1, zero(T), dgt, f)
+    indices
+end
+
+function _append_species_indices!(indices::Vector{T}, blocks, L, species, state::T, dgt, f) where T <: Integer
+    if species > length(blocks)
+        i = state + one(T)
+        if !isnothing(f)
+            change!(dgt, i)
+            f(dgt) || return nothing
+        end
+        push!(indices, i)
+    else
+        prefix = state << L
+        for block in blocks[species]
+            next_state = prefix | (block - one(T))
+            _append_species_indices!(indices, blocks, L, species + 1, next_state, dgt, f)
+        end
+    end
+    nothing
 end
 
 # Interpret the `N` argument into (total particle number or nothing, per-species

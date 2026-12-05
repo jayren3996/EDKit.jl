@@ -1,10 +1,54 @@
 export conserved_operators, eigenstate_operators
 
 # Embed complex vectors into a real vector space when coefficients are real.
-_search_columns(xs, real_coefficients) = begin
-    A = hcat((vec(x) for x in xs)...)
-    real_coefficients ? vcat(real.(A), imag.(A)) : A
+function _search_columns(xs, real_coefficients, scale=1;
+                         embed=real_coefficients && any(x -> !(eltype(x) <: Real), xs))
+    T = promote_type(typeof(scale), (eltype(x) for x in xs)...)
+    m = length(first(xs))
+    A = Matrix{real_coefficients ? real(T) : T}(undef, embed ? 2m : m, length(xs))
+    _fill_search_columns!(A, xs, scale, real_coefficients, embed)
 end
+
+function _fill_search_columns!(A, xs, scale, real_coefficients, embed)
+    m = length(first(xs))
+    for (j, x) in enumerate(xs)
+        if real_coefficients
+            @views A[1:m, j] .= scale .* real.(vec(x))
+            if embed
+                @views A[m+1:2m, j] .= scale .* imag.(vec(x))
+            end
+        else
+            @views A[:, j] .= scale .* vec(x)
+        end
+    end
+    A
+end
+
+# Remove a common diagonal offset without making any diagonal entry larger.
+function _shift_search_operator(o::AbstractMatrix)
+    d = diag(o)
+    lo, hi = extrema(real, d)
+    shift = clamp(zero(lo), lo, hi)
+    if !(eltype(o) <: Real)
+        lo, hi = extrema(imag, d)
+        shift = complex(shift, clamp(zero(lo), lo, hi))
+    end
+    iszero(shift) ? o : o - shift * I
+end
+
+_shift_search_operator(o::_JWLocalMatrix) = o
+
+function _shift_search_operator(o::Operator)
+    o.B isa DoubleBasis && return o
+    # A local identity embeds as a global identity in this basis.
+    mats = map(_shift_search_operator, o.M)
+    all(i -> mats[i] === o.M[i], eachindex(mats)) && return o
+    operator(mats, o.I, o.B)
+end
+
+_shift_search_operator(o) = o
+_dense_search_matrix(o::Matrix) = o
+_dense_search_matrix(o) = Matrix(o)
 
 function _search_options(coefficients, metric, rtol)
     coefficients in (:real, :complex) || throw(ArgumentError("coefficients must be :real or :complex"))
@@ -12,22 +56,13 @@ function _search_options(coefficients, metric, rtol)
     isfinite(rtol) && 0 <= rtol < 1 || throw(ArgumentError("rtol must be finite and satisfy 0 <= rtol < 1"))
 end
 
-# Check cases whose coordinate equivalence is unambiguous. Other basis types
-# require a shared basis object; distinct objects cannot safely be compared by
-# their mutable work buffers or just by dimension.
-function _same_search_basis(a::AbstractBasis, b::AbstractBasis)
-    a === b && return true
-    a isa TensorBasis && b isa TensorBasis && return length(a.dgt) == length(b.dgt) && a.B == b.B
-    a isa ProjectedBasis && b isa ProjectedBasis && return length(a.dgt) == length(b.dgt) && a.B == b.B && a.I == b.I
-    false
-end
 function _check_search_bases(inputs)
     ops = [x for x in inputs if x isa Operator]
     for o in ops
         o.B isa DoubleBasis && throw(ArgumentError("DoubleBasis operators require an explicit matrix with a common domain and codomain"))
     end
     isempty(ops) && return
-    all(o -> _same_search_basis(ops[1].B, o.B), ops) ||
+    all(o -> _same_operator_basis(ops[1].B, o.B), ops) ||
         throw(ArgumentError("EDKit operators must use the same basis; reuse the basis object for symmetry bases"))
 end
 
@@ -71,15 +106,33 @@ function _solve_operator_search(B, R, E; rtol)
             W = W * ef.V[:, excluded_rank+1:end]
         end
     end
-    A = R * W
-    s = svd(A; full=size(A, 1) < size(A, 2))
-    k = size(W, 2)
-    sigma = vcat(s.S, zeros(eltype(s.S), k - length(s.S)))
-    order = sortperm(sigma)
-    vectors = W * s.V[:, order]
-    residuals = [norm(R * vectors[:, i]) for i in axes(vectors, 2)]
-    (; values=sigma[order].^2, vectors, residuals, rank, discarded,
+    result = _search_results(R, W * _search_directions(R * W))
+    (; result..., rank, discarded,
        singular_values=f.S, rank_tolerance=rtol, excluded_rank)
+end
+
+_search_directions(R) = svd(R; full=size(R, 1) < size(R, 2)).V
+
+_search_residuals(R, vectors) = [norm(R * v) for v in eachcol(vectors)]
+
+function _search_results(R, vectors)
+    # Measure the directions actually returned, after mapping them back to the
+    # original coefficients. Cancellation can make the SVD values differ.
+    residuals = _search_residuals(R, vectors)
+    order = sortperm(residuals)
+    (; values=residuals[order].^2, vectors=vectors[:, order], residuals=residuals[order])
+end
+
+# A Euclidean coefficient metric already has full rank and needs no whitening.
+function _coefficient_search(R; rtol)
+    rank = size(R, 2)
+    result = _search_results(R, _search_directions(R))
+    discarded = Matrix{eltype(result.vectors)}(undef, rank, 0)
+    singular_values = ones(eltype(result.values), rank)
+    overlap = Hermitian(Diagonal(ones(eltype(result.vectors), rank)))
+    sol = (; result..., rank, discarded, singular_values,
+           rank_tolerance=rtol, excluded_rank=0)
+    return sol, overlap
 end
 
 """
@@ -102,8 +155,9 @@ singular values after candidate normalization.
 Returns a named tuple containing `values`, coefficient columns `vectors`,
 `commutator` and `overlap` Gram matrices, `residuals`, retained `rank`,
 `discarded` coefficient directions, `singular_values`, `rank_tolerance`, and
-`excluded_rank`. `overlap` is the chosen metric. The squared residuals equal
-`values` up to roundoff. Each Gram matrix uses the normalized trace `tr / D`.
+`excluded_rank`. `overlap` is the chosen metric and `values` are the squared
+residuals of the returned coefficient columns. Each Gram matrix uses the
+normalized trace `tr / D`.
 For `metric=:coefficients`, the overlap is the identity instead.
 
 A projected or symmetry-reduced basis measures conservation within that
@@ -116,22 +170,72 @@ function conserved_operators(H, candidates::AbstractVector; coefficients::Symbol
     isempty(candidates) && throw(ArgumentError("at least one candidate is required"))
     !isempty(exclude) && metric !== :operator && throw(ArgumentError("exclude requires metric=:operator"))
     _check_search_bases(vcat(Any[H], candidates, exclude))
-    h = Matrix(H)
-    d = size(h, 1)
-    d > 0 && size(h, 2) == d || throw(ArgumentError("H must be a nonempty square matrix"))
-    ops = [Matrix(o) for o in candidates]
-    excluded = [Matrix(o) for o in exclude]
-    all(o -> size(o) == (d, d), [ops; excluded]) || throw(DimensionMismatch("all operators must have the same dimensions as H"))
+    d = size(H, 1)
+    d > 0 && size(H, 2) == d || throw(ArgumentError("H must be a nonempty square matrix"))
+    all(o -> size(o) == (d, d), [candidates; exclude]) || throw(DimensionMismatch("all operators must have the same dimensions as H"))
+    T = promote_type(Float64, eltype(H), (eltype(o) for o in candidates)...)
+    h = convert(Matrix{T}, _dense_search_matrix(_shift_search_operator(H)))
+    ops = _dense_search_matrix.(candidates)
     if coefficients === :real
-        all(o -> isapprox(o, o'; rtol=1e-10, atol=0), ops) || throw(ArgumentError("real coefficients require Hermitian candidates"))
+        all(ops) do matrix
+            o = convert(Matrix{T}, matrix)
+            isapprox(o, o'; rtol=1e-10, atol=0)
+        end || throw(ArgumentError("real coefficients require Hermitian candidates"))
     end
     real_coefficients = coefficients === :real
-    physical = _search_columns(ops, real_coefficients) / sqrt(d)
-    R = _search_columns([h * o - o * h for o in ops], real_coefficients) / sqrt(d)
-    B = metric === :operator ? physical : Matrix{eltype(physical)}(I, length(ops), length(ops))
-    E = isempty(excluded) ? zeros(eltype(B), size(B, 1), 0) : _search_columns(excluded, real_coefficients) / sqrt(d)
-    sol = _solve_operator_search(B, R, E; rtol)
-    (; sol..., commutator=Hermitian(R' * R), overlap=Hermitian(B' * B))
+    commutators = map(candidates) do candidate
+        o = convert(Matrix{T}, _dense_search_matrix(_shift_search_operator(candidate)))
+        h * o - o * h
+    end
+    scale = inv(sqrt(d))
+    R = _search_columns(commutators, real_coefficients, scale)
+    if metric === :coefficients
+        sol, overlap = _coefficient_search(R; rtol)
+    else
+        B = _search_columns(ops, real_coefficients, scale)
+        E = _search_exclusions(exclude, B, real_coefficients, scale)
+        sol = _solve_operator_search(B, R, E; rtol)
+        overlap = Hermitian(B' * B)
+    end
+    (; sol..., commutator=Hermitian(R' * R), overlap)
+end
+
+function _search_exclusions(exclude, B, real_coefficients, scale)
+    isempty(exclude) && return zeros(eltype(B), size(B, 1), 0)
+    excluded = _dense_search_matrix.(exclude)
+    # Match the embedding of B. An imaginary component perpendicular to a
+    # purely real candidate space cannot constrain its coefficients.
+    embed = real_coefficients && size(B, 1) > length(first(excluded))
+    _search_columns(excluded, real_coefficients, scale; embed)
+end
+
+function _normalized_search_states(states)
+    V = states isa AbstractVector ? reshape(states, :, 1) : states
+    d, m = size(V)
+    d > 0 && m > 0 || throw(ArgumentError("states must be nonempty"))
+    P = Matrix{promote_type(Float64, eltype(V))}(V)
+    for column in eachcol(P)
+        n = norm(column)
+        isfinite(n) && n > 0 || throw(ArgumentError("states must have finite, nonzero norms"))
+        column ./= n
+    end
+    P
+end
+
+function _state_search_residuals(candidates, P, weights, objective; real_means=false)
+    root_weights = sqrt.(weights)
+    map(candidates) do o
+        # Subtract scalar shifts before multiplying so large diagonal offsets
+        # cannot obscure the part of the action perpendicular to the states.
+        action = _shift_search_operator(o) * P
+        means = [dot(p, a) for (p, a) in zip(eachcol(P), eachcol(action))]
+        real_means && (means = real.(means))
+        objective === :mixture && fill!(means, sum(weights .* means))
+        for (j, column) in enumerate(eachcol(action))
+            @views column .= root_weights[j] .* (column .- means[j] .* P[:, j])
+        end
+        action
+    end
 end
 
 """
@@ -145,7 +249,8 @@ nonnegative `weights` are normalized to sum to one. `objective=:each_state`
 minimizes the weighted average of individual variances, allowing different
 eigenvalues for different states. `objective=:mixture` uses the variance in
 the corresponding mixed state and therefore requires a common eigenvalue for
-zero variance. Existing `covmat` and `qimsolve` retain their original behavior.
+zero variance. [`covmat`](@ref) and [`qimsolve`](@ref) use the density matrix
+formed from the supplied amplitudes.
 
 The default `metric=:coefficients` avoids materializing operator matrices but
 depends on candidate scaling and can admit combinations representing the zero
@@ -167,33 +272,34 @@ function eigenstate_operators(candidates::AbstractVector, states::AbstractVecOrM
     isempty(candidates) && throw(ArgumentError("at least one candidate is required"))
     !isempty(exclude) && metric !== :operator && throw(ArgumentError("exclude requires metric=:operator"))
     _check_search_bases([candidates; exclude])
-    V = states isa AbstractVector ? reshape(states, :, 1) : states
-    d, m = size(V)
-    d > 0 && m > 0 || throw(ArgumentError("states must be nonempty"))
+    P = _normalized_search_states(states)
+    d, m = size(P)
     all(o -> size(o) == (d, d), [candidates; exclude]) || throw(DimensionMismatch("operators and states must have matching dimensions"))
-    norms = [norm(view(V, :, i)) for i in 1:m]
-    all(x -> isfinite(x) && x > 0, norms) || throw(ArgumentError("states must have finite, nonzero norms"))
-    P = V * Diagonal(1 ./ norms)
-    w = isnothing(weights) ? fill(1 / m, m) : collect(weights)
-    length(w) == m && all(x -> x isa Real && isfinite(x) && x >= 0, w) && sum(w) > 0 ||
-        throw(ArgumentError("weights must be nonnegative, finite, match the states, and have positive sum"))
-    w = w ./ sum(w)
-    actions = [o * P for o in candidates]
-    residuals = map(actions) do action
-        means = [dot(view(P, :, i), view(action, :, i)) for i in 1:m]
-        objective === :mixture && (means .= sum(w .* means))
-        (action - P * Diagonal(means)) * Diagonal(sqrt.(w))
+    w = if isnothing(weights)
+        fill(1 / m, m)
+    else
+        supplied = collect(weights)
+        length(supplied) == m && all(x -> x isa Real && isfinite(x) && x >= 0, supplied) ||
+            throw(ArgumentError("weights must be nonnegative, finite, and match the states"))
+        largest = maximum(supplied)
+        largest > 0 || throw(ArgumentError("at least one weight must be positive"))
+        scaled = map(supplied) do weight
+            value, maximum_value, _ = promote(weight, largest, 1.0)
+            value / maximum_value
+        end
+        scaled ./ sum(scaled)
     end
+    residuals = _state_search_residuals(candidates, P, w, objective)
     real_coefficients = coefficients === :real
     R = _search_columns(residuals, real_coefficients)
-    if metric === :operator
-        ops = [Matrix(o) for o in candidates]
-        B = _search_columns(ops, real_coefficients) / sqrt(d)
-        E = isempty(exclude) ? zeros(eltype(B), size(B, 1), 0) : _search_columns([Matrix(o) for o in exclude], real_coefficients) / sqrt(d)
+    if metric === :coefficients
+        sol, overlap = _coefficient_search(R; rtol)
     else
-        B = Matrix{eltype(R)}(I, length(candidates), length(candidates))
-        E = zeros(eltype(B), size(B, 1), 0)
+        scale = inv(sqrt(d))
+        B = _search_columns(_dense_search_matrix.(candidates), real_coefficients, scale)
+        E = _search_exclusions(exclude, B, real_coefficients, scale)
+        sol = _solve_operator_search(B, R, E; rtol)
+        overlap = Hermitian(B' * B)
     end
-    sol = _solve_operator_search(B, R, E; rtol)
-    (; sol..., covariance=Hermitian(R' * R), overlap=Hermitian(B' * B))
+    (; sol..., covariance=Hermitian(R' * R), overlap)
 end

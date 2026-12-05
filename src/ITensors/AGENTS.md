@@ -2,8 +2,8 @@
 
 ## Scope
 
-- Applies to vector/MPS/MPO conversions, Pauli-basis helpers, and TEBD
-  utilities in this folder.
+- Applies to the Pauli-basis helpers in this folder and the tensor-network
+  methods under `ext/EDKitITensorsExt/` and `ext/EDKitITensorMPSExt/`.
 
 ## Working Rules
 
@@ -11,6 +11,7 @@
   and operator-space conversions.
 - Treat EDKit coordinate conventions as the source of truth when round-tripping
   with ITensors.
+- Keep the Pauli algebra accessible without loading either extension.
 - When changing conversions, check both plain vector round-trips and
   symmetry-resolved `mps2vec(..., B)` behavior.
 

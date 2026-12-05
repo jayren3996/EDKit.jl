@@ -27,6 +27,7 @@ dissipation_mat
 mps2pmps
 pmps2mpo
 mpo2pmpo
+EDKit.density_expect
 tebd_n!
 EDKit.tebd4
 ```

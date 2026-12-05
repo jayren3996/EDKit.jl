@@ -6,7 +6,7 @@ This page introduces the core EDKit workflow:
 2. specify where they act,
 3. choose a basis,
 4. build an operator,
-5. apply it or convert it to an explicit matrix.
+5. apply it to solve for the low-energy states, or convert it to an explicit matrix.
 
 ## The Main Abstraction
 
@@ -45,27 +45,44 @@ H = operator(mats, inds, L)
 
 `H` is now an `Operator` acting on the full `TensorBasis` of a spin-1/2 chain.
 
-## Using The Operator
+## Find the Ground State
 
-Apply it to a state:
-
-```julia
-psi = normalize(randn(ComplexF64, 2^L))
-Hpsi = H * psi
-```
-
-Convert it to explicit matrix representations:
+To find only the lowest eigenpair of the XXZ Hamiltonian, add `KrylovKit` to
+your Julia environment with `pkg> add KrylovKit`, and give its eigensolver a
+function that applies `H` to a vector.
 
 ```julia
-Hdense = Array(H)
-Hsparse = sparse(H)
+using KrylovKit: eigsolve
+using Random
+
+v0 = randn(MersenneTwister(123), ComplexF64, size(H, 1))
+energies, states, info = eigsolve(x -> H * x, v0, 1, :SR; ishermitian = true)
+@assert info.converged >= 1
+
+E0, ψ0 = first(energies), first(states)
+residual = norm(H * ψ0 - E0 * ψ0)
+@assert residual < 1e-10
 ```
 
-Diagonalize the dense version:
+`:SR` selects the smallest real eigenvalues and `ishermitian = true` selects
+the Lanczos algorithm. Each iteration applies the local terms in `H` directly.
+The residual is an independent check of how accurately the returned state
+solves the eigenvalue equation.
+
+## Materialize a Small Hamiltonian
+
+Use `Array(H)` to obtain the full spectrum of a small Hamiltonian, or
+`sparse(H)` to store its nonzero entries and reuse the matrix across
+applications. Both conversions assemble a matrix. `Hermitian(H)` also
+materializes the operator.
 
 ```julia
-vals = eigvals(Hermitian(Hdense))
+vals = eigvals(Hermitian(Array(H)))
+H_sparse = sparse(H)
 ```
+
+For a Krylov solve with the sparse matrix, pass `x -> H_sparse * x` to
+`eigsolve`. The sparse route pays an assembly and storage cost up front.
 
 ## A First Time-Evolution Example
 
@@ -112,23 +129,25 @@ EDKit can also work directly in a symmetry sector instead of the full Hilbert sp
 For example, the half-filling momentum-zero sector can be built with the high-level `basis(...)` helper:
 
 ```julia
-using EDKit, LinearAlgebra
+using EDKit
 
 L = 12
 B = basis(L = L, N = L ÷ 2, k = 0)
 
 h2 = spin((1.0, "xx"), (1.0, "yy"), (1.0, "zz"))
 H = trans_inv_operator(h2, 1:2, B)
-
-vals, vecs = eigen(Hermitian(Array(H)))
 ```
 
-The construction logic is the same as before, but the basis is now symmetry reduced.
+The same matrix-free solve now acts only within the selected sector. For this
+length-12 antiferromagnetic Heisenberg chain, the sector contains the ground
+state. For a model with unknown ground-state quantum numbers, compare the
+lowest energies across the relevant sectors.
 
 ## What To Read Next
 
 - [Bases and Sectors](manual/bases.md) explains which basis to use.
 - [Operators](manual/operators.md) explains `operator`, `trans_inv_operator`, and `spin`.
+- [Longitudinal Structure Factor](examples/longitudinal-structure-factor.md) uses a ground state to compute a momentum-resolved spectrum.
 - [Maps and Symmetrizers](manual/maps.md) explains how to move between bases.
 - [Time Evolution](manual/time-evolution.md) explains how to propagate state
   vectors with the adaptive Krylov/Lanczos API.

@@ -190,6 +190,7 @@
         Bt = TensorBasis(L = L, base = 2)
         @test Array(fermion_operator("nn", [2, 5], Bf)) ≈
               Array(operator(kron(kron(kron(n_mat, Id2), Id2), n_mat), [2, 3, 4, 5], Bt))
+        @test size(only(fermion_operator("nn", [2, 5], Bf).M)) == (4, 4)
         # nn is symmetric in its arguments
         @test Array(fermion_operator("nn", [2, 5], Bf)) ≈
               Array(fermion_operator("nn", [5, 2], Bf))
@@ -277,8 +278,7 @@
             @test_throws ErrorException fermion_operator(op, [1, 2], Bp)
         end
 
-        # Diagonal / identity operators carry no JW string and commute with
-        # any permutation, so they remain valid.
+        # Density terms have no JW string and can be projected into a sector.
         @test fermion_operator("n", [1], Bt) isa EDKit.Operator
         @test fermion_operator("z", [2], Bt) isa EDKit.Operator
         @test fermion_operator("I", [3], Bp) isa EDKit.Operator
@@ -522,10 +522,7 @@
         @test Array(H) isa Matrix
     end
 
-    @testset "Single-site c†/c sparse-build at moderate L" begin
-        # Regression: the kron chain used to allocate a 2^i × 2^i dense
-        # intermediate. After sparsification this should stay light even for
-        # i = 10 on L = 10 (matrix has 2^(i-1) = 512 nonzeros).
+    @testset "Single-site c†/c parity prefix at moderate L" begin
         σ⁺ = Array(EDKit.spin_Sp(2))
         σ⁻ = Array(EDKit.spin_Sm(2))
         σ_z = [1.0 0.0; 0.0 -1.0]
@@ -559,4 +556,74 @@
               SpinlessFermionBasis(L = 6, N = 2).I
         @test_throws ErrorException SpinlessFermionBasis(L = 6, nf = 0.5 + 1e-8)
     end
+end
+
+@testset "Compact Jordan–Wigner intervals" begin
+    L = 22
+    even = SpinlessFermionBasis(L=L, N=2)
+    odd = SpinlessFermionBasis(L=L, N=1)
+    hop = fermion_operator("+-", [1, L], even)
+    first_mode = 1 << (L - 1)
+    expected = spzeros(size(even)...)
+    for (col, label) in enumerate(even.I)
+        state = label - 1
+        if isodd(state) && iszero(state & first_mode)
+            row = searchsortedfirst(even.I, state + first_mode)
+            expected[row, col] = -1
+        end
+    end
+    @test sparse(hop) == expected
+    @test Array(hop) == expected
+    @test hop * ones(size(hop, 2), 3) == expected * ones(size(hop, 2), 3)
+    @test Base.summarysize(only(hop.M)) < 2^12
+    opposite_parity = fermion_operator("+-", [1, L], odd)
+    ψ = ones(size(odd, 1))
+    @test sum(opposite_parity * ψ) == 1
+    @test transition_action(hop, odd, odd, ψ) == opposite_parity * ψ
+    @test Array(operator(hop.M, hop.I, odd)) == Array(opposite_parity)
+    @test sparse(im * (hop + adjoint(hop)) / 2) == im * (expected + expected') / 2
+
+    large = SpinlessFermionBasis(UInt128; L=8sizeof(Int) - 1, N=1)
+    @test_throws ArgumentError fermion_operator("+-", [1, length(large)], large)
+end
+
+@testset "Hubbard bond and projection conventions" begin
+    for boundary in (:open, :periodic)
+        B = SpinfulFermionBasis(L=1)
+        @test Array(hubbard(B; t=1, U=4, μ=1, boundary)) == Diagonal([0, -1, -1, 2])
+        zero_h = hubbard(B; t=1, U=0, μ=0, boundary)
+        @test zero_h isa EDKit.Operator
+        @test size(zero_h) == (4, 4)
+        @test iszero(sparse(zero_h))
+    end
+
+    L = 4
+    B = SpinfulFermionBasis(L=L, N=(2, 1))
+    F = SpinfulFermionBasis(L=L)
+    for boundary in (:open, :periodic)
+        bonds = boundary == :periodic ? (1:L) : (1:(L - 1))
+        direct = sum(((σ, i),) -> begin
+            lo, hi = minmax(fermionmode(B, i, σ), fermionmode(B, mod1(i + 1, L), σ))
+            local_hop = fermion("+-", hi - lo + 1)
+            operator(-(local_hop + local_hop'), collect(lo:hi), B)
+        end, [(σ, i) for σ in (1, 2) for i in bonds])
+        @test sparse(hubbard(B; boundary)) == sparse(direct)
+        @test Array(hubbard(F; boundary))[B.I, B.I] == Array(direct)
+    end
+    @test sparse(hubbard(B; t=0, U=2, μ=1)) ==
+          Diagonal([2count_ones(((q - 1) >> L) & (q - 1) & ((1 << L) - 1)) - 3 for q in B.I])
+
+    B = SpinfulFermionBasis(L=2, N=(1, 1))
+    mid = SpinfulFermionBasis(L=2, N=(0, 2))
+    F = SpinfulFermionBasis(L=2)
+    A = fermion_operator("+-", [1, 3], DoubleBasis(B, mid))
+    C = fermion_operator("+-", [4, 2], DoubleBasis(mid, B))
+    exchange = sparse(A) * sparse(C)
+    Af = fermion_operator("+-", [1, 3], F)
+    Cf = fermion_operator("+-", [4, 2], F)
+    @test exchange == (sparse(Af) * sparse(Cf))[B.I, B.I]
+    @test nonzeros(exchange) == [-1.0]
+    A0 = fermion_operator("+-", [1, 3], B)
+    C0 = fermion_operator("+-", [4, 2], B)
+    @test iszero(sparse(A0) * sparse(C0))
 end

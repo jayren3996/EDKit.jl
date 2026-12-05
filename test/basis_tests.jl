@@ -167,3 +167,23 @@
         @test_throws AssertionError TranslationFlipBasis(L = 7, k = 0, p = 1)
     end
 end
+
+@testset "Fermion basis candidate enumeration" begin
+    for N in 0:4, k in 0:3
+        direct = TranslationalFermionBasis(; L=4, N, k, small_N=true)
+        scan = TranslationalFermionBasis(; L=4, N, k, small_N=false)
+        @test direct.I == scan.I
+        @test direct.R == scan.R
+    end
+    f = dgt -> dgt[1] == 0
+    @test isempty(TranslationalFermionBasis(; L=4, N=1, f).I)
+    for (L, N, f) in ((5, (4, 1), nothing), (4, (0, 3, 1), f))
+        S = length(N)
+        direct = SpinfulFermionBasis(; L, S, N, f)
+        scan = SpinfulFermionBasis(; L, S, N, f, small_N=false)
+        @test direct.I == scan.I
+    end
+    @test length(SpinfulFermionBasis(L=10, N=(9, 1)).I) == 100
+    @test_throws ErrorException SpinlessFermionBasis(Int8; L=7, N=1)
+    @test length(SpinlessFermionBasis(Int128; L=67, N=1).I) == 67
+end

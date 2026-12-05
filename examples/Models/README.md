@@ -2,6 +2,7 @@
 
 This folder collects physics examples organized around specific models rather than a single API feature.
 
+- [`LongitudinalStructureFactor.jl`](LongitudinalStructureFactor.jl) computes the exact `Szz(q, ω)` lines of a periodic Heisenberg chain in the momentum sector reached by the Fourier spin operator.
 - `ConstrainedPXP.ipynb`: constrained Hilbert-space construction, diagonalization, and Neel-overlap diagnostics in the PXP model.
 - `GapRatioXXZ.ipynb`: random-field XXZ chain and level-statistics analysis with `meangapratio`.
 - `PXPDrive.ipynb`: driven PXP dynamics notebook.

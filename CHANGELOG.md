@@ -9,12 +9,25 @@ This release is the outcome of a full section-by-section review. It includes
 breaking changes; see each entry below.
 
 ### Breaking
+- Dense `steadystate` reports numerically degenerate stationary spaces as an
+  error. Diagnostics for a returned state include its smallest eigenvalue.
+- `qimsolve` returns orthonormal coefficient columns, preserving small
+  coefficients that contribute to the reconstructed operator.
+- The one-dimensional `basis(k=…)` and `TranslationalBasis(k=…)` use the
+  same physical right-shift eigenvalue, `exp(-2πim*k/(L/a))`. To reproduce a
+  block labeled `k` by the previous high-level constructor, use `-k` modulo
+  `L/a`. The zero and zone-boundary momenta retain their labels.
+- Three-argument `mul!(y, H, x)` overwrites `y`. Use
+  `mul!(y, H, x, 1, 1)` where a previous result should accumulate.
+- The tensor-network bridges load through package extensions. Add ITensors
+  and ITensorMPS to environments using MPS workflows, then load both
+  packages alongside EDKit.
 - `basis(...)` with a fixed charge `N` and a spin-inversion symmetry (`z` or a
   custom inversion generator) off half-filling now throws instead of silently
   returning an incomplete basis with a wrong spectrum (`abelian-1`).
-- `productstate` now errors on configurations outside the basis sector and
-  returns a complex vector for symmetry-reduced bases (previously silent / always
-  `Float64`).
+- `productstate(v, B)` returns a normalized sector state. Use
+  `productstate(v, B; normalize=false)` for the raw orthogonal projection
+  and its physical sector weight.
 - Basis constructors (`TensorBasis`, `ProjectedBasis`, `AbelianBasis`, and the
   symmetry bases) now error when `base^L` does not fit the chosen index `dtype`,
   instead of silently overflowing to wrong/negative/empty representatives
@@ -30,17 +43,32 @@ breaking changes; see each entry below.
   (`parityflip-2`).
 
 ### Fixed
-- `productstate` now works correctly for symmetry-reduced bases: it uses a local
-  digit buffer (no shared-state mutation), keeps the orbit phase/normalization
-  coefficient, allocates with the basis element type, and errors on
-  configurations outside the basis sector instead of silently writing amplitude
-  onto basis vector 1 (`productstate`).
-- `AbelianBasis` / `basis(...)` with a non-default index `dtype` (e.g. `Int32`)
-  no longer throws a `MethodError`; representatives and base are converted to the
-  requested type at construction (`abelian-2`). Note: the base-2 integer fast
-  path remains bounded by 64-bit orbit machinery, so `L ≤ 62`/`64` still applies
-  regardless of `dtype` (`abelian-7`; `_gosper_enumerate` already errors above
-  this, and the new capacity guard reports it with a clearer message).
+- `timeevolve` prepares the matrix-free action of a local Hamiltonian once per
+  evolution. `matrixfree(H)` exposes the same action for repeated products and
+  other iterative solvers.
+- Abelian sectors use exact integer characters to check stabilizers, including
+  relations among redundant generators. Unsigned indices now give the same
+  higher-spin fixed-charge sectors as signed indices.
+- Finite-lattice operators that preserve a sector's site permutations can use
+  one orbit representative for both assembly and matrix-free application.
+- Fermion operators store parity strings compactly. Periodic Hubbard hopping
+  and single creation operators keep their signs when applied across sectors.
+- Dilute occupation sectors use the occupied subsystem configurations for
+  Schmidt spectra. Rényi entropies are stable near one and at infinite order.
+- Pauli-space MPO sandwich maps support complex bond gauges. Full-chain TEBD
+  gates apply in sweep order, and MPS conversion preserves complex amplitudes.
+- Quadratic Lindblad generators use the Hermitian hopping and antisymmetric
+  pairing components. Lindblad maps snapshot the supplied jumps and Hamiltonian.
+- Conserved-operator and covariance searches handle common scalar offsets,
+  overflow-prone integer products, and large finite mixture weights.
+- Local observables and rectangular operators use the physical source and
+  target projections. Taking the adjoint exchanges the two coordinate spaces.
+  Subsystem charge projections now retain the Schmidt amplitude and phase.
+- Lanczos and Lindblad propagation retain the boundary residual and resolve
+  the time interval used for error estimation, including in weakly coupled
+  systems. Steady-state calculations can return a residual and convergence flag.
+- Fixed-charge enumeration uses the basis index type. Spinful sectors with
+  per-species counts can be constructed directly from the allowed occupations.
 - `mul!(target, opt::Operator, m::AbstractMatrix, …)` now uses the `sparse!`
   cache (SpMM) like `*` and `mul` already did, so block and iterative-solver code
   that calls the standard `mul!` gets the documented acceleration instead of

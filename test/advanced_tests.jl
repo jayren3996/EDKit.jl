@@ -73,6 +73,10 @@
         @test size(H_xx) == (size(Bk1, 1), size(Bk0, 1))
         @test norm(H_xx) < 1e-12
 
+        H_identity = trans_inv_operator(spin("I"), 1, Tk01)
+        @test norm(Array(H_identity)) < 1e-12
+        @test norm(sparse(H_identity)) < 1e-12
+
         # The diagonal-sector check guards against a degenerate "always zero"
         # DoubleBasis implementation: same operator on Tk00 = DoubleBasis(Bk0, Bk0)
         # must reproduce the within-sector operator and be non-zero.
@@ -119,6 +123,152 @@
         Pk1 = symmetrizer(DoubleBasis(Bk1, Bfull_mom))
         recon = Pk1 * σx_full * Pk0'
         @test recon ≈ ground atol = 1e-12
+    end
+
+    @testset "General operator action between bases" begin
+        rng = stable_rng(81)
+        Bk0 = TranslationalBasis(L = L, k = 0, base = 2, threaded = false)
+        Bk1 = TranslationalBasis(L = L, k = 1, base = 2, threaded = false)
+        Bn = ProjectedBasis(L = L, N = 2, base = 2, threaded = false)
+        Bnp = ProjectedBasis(L = L, N = 3, base = 2, threaded = false)
+        Bs = [Bfull, Bn, Bnp, Bk0, Bk1, Bpar,
+              basis(L = L, k = 1, base = 2, threaded = false)]
+        localmat = ComplexF64[1 2im; -im -1]
+        H = operator([localmat, spin("XY")], [[1], [1, 2]], Bfull)
+        Hfull = Array(H)
+        for src in Bs, dst in Bs
+            T = DoubleBasis(dst, src)
+            input = randn(rng, ComplexF64, size(src, 1), 2)
+            expected = sector_embedding(dst)' * Hfull * sector_embedding(src) * input
+            @test transition_action(H, T, input) ≈ expected atol = 1e-10
+            @test transition_action(H, T, input[:, 1]) ≈ expected[:, 1] atol = 1e-10
+        end
+        @testset "Construction uses the same physical block" begin
+            blocks = ((Bk0, Bk0), (Bk1, Bk0), (Bk0, Bk1), (Bpar, Bpar),
+                      (Bnp, Bn), (Bs[end], Bk1), (Bk0, Bfull), (Bfull, Bk1))
+            for (dst, src) in blocks
+                T = DoubleBasis(dst, src)
+                block = operator(H.M, H.I, T)
+                expected = sector_embedding(dst)' * Hfull * sector_embedding(src)
+                @test Array(block) ≈ expected atol = 1e-12
+                @test sparse(block) ≈ expected atol = 1e-12
+                assert_mul_variants_match_dense(block, randn(rng, ComplexF64, size(src, 1)), expected)
+                assert_mul_variants_match_dense(block, randn(rng, ComplexF64, size(src, 1), 2), expected)
+            end
+        end
+
+        @test_throws DimensionMismatch transition_action(H, DoubleBasis(Bk1, Bk0), zeros(size(Bk0, 1) + 1))
+        Hother = operator(spin("X"), [1], TensorBasis(L = L + 1))
+        @test_throws ArgumentError transition_action(Hother, DoubleBasis(Bk1, Bk0), zeros(size(Bk0, 1)))
+
+        # The stored basis does not constrain the physical terms of the action.
+        Hsector = operator(localmat, [1], Bk0)
+        v = randn(rng, ComplexF64, size(Bk0, 1))
+        reference = sector_embedding(Bk1)' * Array(operator(localmat, [1], Bfull)) * sector_embedding(Bk0) * v
+        @test transition_action(Hsector, DoubleBasis(Bk1, Bk0), v) ≈ reference atol = 1e-10
+
+        Bmixed = MixedTensorBasis(dims = [2, 3])
+        Hmixed = operator(reshape(collect(1.0:9.0), 3, 3), [2], Bmixed)
+        vmixed = randn(rng, size(Bmixed, 1))
+        @test transition_action(Hmixed, Bmixed, Bmixed, vmixed) ≈ Hmixed * vmixed
+        @test Array(operator(Hmixed.M, Hmixed.I, DoubleBasis(Bmixed, Bmixed))) ≈ Array(Hmixed)
+
+        # Translating fermions carries an occupation-dependent sign.
+        signed = TranslationalFermionBasis(L=L, N=2, k=1, threaded=false)
+        Ffull = Array(fermion_operator("+-", [1, 3], Bfull))
+        Fsigned = fermion_operator("+-", [1, 3], signed)
+        E = sector_embedding(signed)
+        @test Array(Fsigned) ≈ E' * Ffull * E atol = 1e-12
+    end
+
+    @testset "Changing a translated term keeps the physical same-sector projection" begin
+        Bk = TranslationalBasis(L=L, k=1, threaded=false)
+        H = trans_inv_operator(spin("X"), 1, Bk)
+        @test EDKit._preserves_site_permutations(H, Bk)
+        H.M[1] = sparse(spin("Z"))
+        @test !EDKit._preserves_site_permutations(H, Bk)
+        E = sector_embedding(Bk)
+        @test Array(H) ≈ E' * Array(operator(H.M, H.I, Bfull)) * E atol = 1e-12
+    end
+
+    @testset "Pure site permutations on a 4×3 torus" begin
+        nx, ny = 4, 3
+        sites = [(x, y) for y in 0:ny-1 for x in 0:nx-1]
+        sx = [mod(x+1, nx) + nx*y + 1 for (x, y) in sites]
+        sy = [x + nx*mod(y+1, ny) + 1 for (x, y) in sites]
+        Ltorus = nx * ny
+        source = basis(L=Ltorus, N=Ltorus÷2, symmetries=[(sx, 1), (sy, 1)])
+        target = basis(L=Ltorus, N=Ltorus÷2, symmetries=[(sx, 0), (sy, 1)])
+        full = TensorBasis(L=Ltorus)
+        bonds = [[i, p[i]] for p in (sx, sy) for i in 1:Ltorus]
+        heisenberg = spin((1.0, "xx"), (1.0, "yy"), (1.0, "zz"))
+        local_terms = fill(heisenberg, length(bonds))
+        H = operator(local_terms, bonds, source)
+        E = sparse(sector_embedding(source))
+        Hfull = sparse(operator(local_terms, bonds, full))
+        expected = E' * Hfull * E
+
+        @test eltype(H) <: Complex
+        @test EDKit._uses_representative(H, source, source)
+        @test Array(H) ≈ expected
+        @test sparse(H) ≈ expected
+        rhs = randn(stable_rng(310), ComplexF64, size(H, 2), 3)
+        assert_mul_variants_match_dense(H, rhs[:, 1], expected)
+        assert_mul_variants_match_dense(H, rhs, expected)
+
+        # Replacing a stored local matrix after the first action invalidates
+        # the symmetry proof. The full projection still works in both blocks.
+        H.M[1] = spin("ZZ")
+        @test !EDKit._uses_representative(H, source, source)
+        Hfull = sparse(operator(H.M, H.I, full))
+        @test sparse(H) ≈ E' * Hfull * E
+        @test H * rhs ≈ E' * Hfull * E * rhs
+
+        block = operator(H.M, H.I, DoubleBasis(target, source))
+        cross = sparse(sector_embedding(target))' * Hfull * E
+        @test norm(cross) > 1e-6
+        @test sparse(block) ≈ cross
+        assert_mul_variants_match_dense(block, rhs, cross)
+
+        single_axis = basis(L=Ltorus, N=Ltorus÷2, symmetries=[(sx, 1)])
+        overlap = symmetrizer(DoubleBasis(single_axis, source))
+        @test overlap ≈ sparse(sector_embedding(single_axis))' * E
+    end
+
+    @testset "Wide matrix action on a binary product basis" begin
+        Lwide = 12
+        H = operator(spin("X"), [Lwide], TensorBasis(L=Lwide))
+        input = randn(stable_rng(311), ComplexF64, size(H, 2), 16)
+        rhs = view(input, :, 1:2:16)
+        rows = [xor(i - 1, 1) + 1 for i in axes(rhs, 1)]
+        @test EDKit.mul(H, rhs) == rhs[rows, :]
+        @test size(EDKit.mul(H, view(input, :, 1:0))) == (size(H, 1), 0)
+    end
+
+    @testset "Sparse assembly of an explicit long local fermion matrix" begin
+        Lhop = 12
+        B = SpinlessFermionBasis(L=Lhop, N=2)
+        H = operator(fermion("+-", Lhop), collect(1:Lhop), B)
+        @test EDKit._sparse_triplet_sizehint(H) == size(H, 2)
+        S = sparse(H)
+        @test nnz(S) == Lhop - 2
+        @test nonzeros(S) == fill(-1.0, Lhop - 2)
+    end
+
+    @testset "Rectangular adjoint reverses source and target" begin
+        vacuum = SpinlessFermionBasis(L=3, N=0)
+        particle = SpinlessFermionBasis(L=3, N=1)
+        create = fermion_operator("+", [2], DoubleBasis(particle, vacuum))
+        destroy = create'
+        @test size(create) == (3, 1)
+        @test size(destroy) == (1, 3)
+        @test norm(Array(create)) ≈ 1
+        @test Array(destroy) ≈ Array(create)'
+        @test Array(destroy') ≈ Array(create)
+        x = ComplexF64[1+im]
+        y = ComplexF64[2, 1-im, 1+im]
+        @test dot(y, create * x) ≈ dot(destroy * y, x)
+        @test_throws ArgumentError create + destroy
     end
 
     @testset "DoubleBasis symmetrizer is physically correct on momentum sectors" begin

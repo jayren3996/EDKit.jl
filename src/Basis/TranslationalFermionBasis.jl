@@ -79,6 +79,7 @@ function (judge::TranslationFermionJudge)(dgt::AbstractVector{<:Integer}, i::Int
             _fermion_check_momentum(n, judge.K, judge.L, σ) || return (false, 0.0)
             return (true, judge.C[n])
         end
+        isnothing(judge.F) || judge.F(dgt) || return (false, 0.0)
     end
     # Full period L: σ = +1 (N(N-1) even) and φ_L = 1, so always compatible.
     true, judge.C[judge.L]
@@ -119,7 +120,9 @@ function TranslationalFermionBasis(dtype::DataType=Int64;
     base = convert(dtype, base)
     norm = [len / sqrt(i) for i in 1:len]
     evenN = iseven(N)
-    judge = TranslationFermionJudge(f, k, len, base, norm, evenN)
+    # Full scans must apply the same occupation-number constraint as direct enumeration.
+    g = small_N ? f : _charge_predicate(f, N)
+    judge = TranslationFermionJudge(g, k, len, base, norm, evenN)
     # Enumerate fermion-N (occupied) states. The fixed-weight enumerator counts
     # in the projected (dgt=0) convention, so pass `L - N` (mirrors
     # SpinlessFermionBasis).

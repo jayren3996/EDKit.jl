@@ -50,6 +50,29 @@
         @test norm(timeevolve(As, ψ0, 0.8; tol = 1e-12, m_init = 20, m_max = 35) - ψref) < 1e-10
     end
 
+    @testset "Energy origin and time units" begin
+        X = [0.0 1.0; 1.0 0.0]
+        ψ0 = [1.0, 0.0]
+        t = π / 2
+        ψ = timeevolve(X, ψ0, t)
+        @test abs2(ψ[2]) ≈ 1
+        @test timeevolve(X + 1e8 * I, ψ0, t) ≈ cis(-1e8 * t) * ψ
+        @test timeevolve(1e-9 * X, ψ0, t / 1e-9; m_init=1, m_max=2) ≈ ψ
+    end
+
+    @testset "Opt out of basis reuse between output times" begin
+        H = [0.0 1.0; 1.0 0.0]
+        ψ0 = [1.0, 0.0]
+        ts = [-0.5, 0.0, -0.2, -0.2]
+        states, diag = timeevolve(H, ψ0, ts; reuse_basis=false, return_diagnostics=true)
+        @test diag.basis_builds == 2
+        @test diag.restarts == 1
+        @test diag.total_times_served == length(ts)
+        for (i, t) in pairs(ts)
+            @test states[:, i] ≈ exp(-im * t * H) * ψ0
+        end
+    end
+
     @testset "Symmetry sector compatibility" begin
         L = 8
         # Half-filling k=0 sector of an XXZ chain.
@@ -276,5 +299,38 @@
         # output time accurately without over-confident acceptance.
         ψfinal = timeevolve(H, ψ0, 12.0; tol = 1e-10, m_init = 20, m_max = 40)
         @test norm(ψfinal - exp(-1im * 12.0 * H) * ψ0) < 1e-8
+    end
+end
+
+@testset "Prepared operator lifecycle in adaptive evolution" begin
+    B = TensorBasis(L=9)
+    H = trans_inv_operator(spin((1.0,"xx"), (1.0,"yy"), (1.0,"zz")), 1:2, B)
+    ψ = random_state(B)
+    A = matrixfree(H)
+    @test matrixfree(A) === A
+    @test A(ψ) ≈ H * ψ
+    @test_throws DimensionMismatch mul!(zeros(ComplexF64, length(ψ) - 1), A, ψ)
+    @test_throws DimensionMismatch mul!(similar(ψ), A, ψ[2:end])
+    @test_throws DimensionMismatch A * zeros(1, 4)
+    @test mul!(fill(ComplexF64(NaN), length(ψ)), A, ψ, 0, 0) == zero(ψ)
+
+    small_int = operator(fill(Int8(100), 2, 2), [1], B)
+    for action in (small_int, matrixfree(small_int))
+        @test mul!(similar(ψ), action, ψ, Int8(100), 0) ≈ sparse(small_int) * (100 .* ψ)
+    end
+
+    S = sparse(H)
+    cache = KrylovEvolutionCache(H, ψ; m_init=5)
+    @test cache.H isa EDKit.MatrixFreeOperator
+    @test isnothing(EDKit._cached_sparse(H))
+    nonzeros(H.M[1]) .*= 2
+    @test H * ψ ≈ sparse(H) * ψ
+    @test A(ψ) ≈ S * ψ
+    @test timeevolve!(cache, 0.7) ≈ timeevolve(S, ψ, 0.7)
+    Scached = sparse!(H)
+    try
+        @test KrylovEvolutionCache(H, ψ; m_init=5).H === Scached
+    finally
+        clear_sparse_cache!()
     end
 end

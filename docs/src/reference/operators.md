@@ -14,6 +14,7 @@ jw_string_required
 hubbard
 addto!
 EDKit.mul
+matrixfree
 sparse!
 clear_sparse_cache!
 ```

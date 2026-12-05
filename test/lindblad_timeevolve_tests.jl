@@ -108,6 +108,50 @@
         end
     end
 
+    @testset "Weak and ordinary damping agree after rescaling time" begin
+        H = zeros(2, 2)
+        ρ0 = densitymatrix([0.0, 1.0])
+        times = [0.0, 0.25, 1.0, 2.0]
+        for γ in (1.0, 1e-9)
+            jump = sqrt(γ) * [0.0 1.0; 0.0 0.0]
+            A = LiouvillianMap(H, [jump])
+            states = lindblad_timeevolve(A, ρ0, times ./ γ; m_init=1, m_max=4)
+            for (t, ρ) in zip(times, states)
+                @test tr(ρ.ρ) ≈ 1
+                @test ρ.ρ ≈ Diagonal([1 - exp(-t), exp(-t)]) atol=1e-12
+            end
+        end
+    end
+
+    @testset "Long candidate intervals preserve the sampling rate" begin
+        H = [0.0 1.0; 1.0 0.0]
+        A = LiouvillianMap(H, Matrix{Float64}[])
+        ρ0 = densitymatrix([1.0, 0.0])
+        t = 13 * 512π / sqrt(2)
+        restricted = LindbladArnoldiCache(A, ρ0; m_init=2, m_max=2, tol=1e-7)
+        n, interval = EDKit._resolved_interval(restricted, t)
+        @test n == EDKit._MONITOR_SAMPLE_CAP
+        @test interval < t
+        @test 0 ≤ EDKit._max_valid_interval(restricted, t) < interval
+
+        ρ, diag = lindblad_timeevolve(A, ρ0, t; m_init=2, m_max=4, return_diagnostics=true)
+        @test diag.basis_extensions == 1
+        @test ρ.ρ[2, 2] ≈ sin(t)^2 atol=1e-10
+        @test tr(ρ.ρ) ≈ 1 atol=1e-10
+    end
+
+    @testset "Projected step cache remains bounded over distinct outputs" begin
+        H = [0.0 1.0; 1.0 0.0]
+        A = LiouvillianMap(H, Matrix{Float64}[])
+        cache = LindbladArnoldiCache(A, densitymatrix([1.0, 0.0]))
+        for t in range(0.01, 2.0; length=40)
+            ρ = lindblad_timeevolve!(cache, t)
+            @test ρ.ρ[2, 2] ≈ sin(t)^2 atol=1e-12
+        end
+        @test cache.diagnostics.basis_builds == 1
+        @test length(cache.step_cache) ≤ 16
+    end
+
     @testset "Sparse LiouvillianMap cache workflow" begin
         H = sparse(ComplexF64[0.0 0.2; 0.2 0.1])
         jumps = sparse.([sqrt(0.3) * ComplexF64[0 1; 0 0]])

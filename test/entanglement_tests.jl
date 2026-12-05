@@ -186,3 +186,96 @@ end
         @test threaded_abel[i] ≈ serial_abel[i]
     end
 end
+
+@testset "Physical Schmidt projection and trivial subsystem" begin
+    full = TensorBasis(L=4)
+    charged = ProjectedBasis(L=2, N=1)
+    ghz = normalize(productstate([0, 0, 0, 0], full) + productstate([1, 1, 1, 1], full))
+    @test iszero(EDKit.schmidt(ghz, 1:2, full; B1=charged, B2=charged))
+    @test iszero(rdm(ghz, 1:2, full; B1=charged, B2=charged))
+
+    L = 6
+    rng = MersenneTwister(8)
+    full = TensorBasis(; L)
+    v = normalize(randn(rng, ComplexF64, size(full, 1)))
+    A = [5, 3, 1]
+    left = TranslationalBasis(L=3, k=1)
+    right = basis(L=3, k=1)
+    S = EDKit.schmidt(v, A, full)
+    EA = sector_embedding(left)
+    EB = sector_embedding(right)
+    projected = EDKit.schmidt(v, A, full; B1=left, B2=right)
+    @test projected ≈ EA' * S * conj(EB)
+    @test tr(rdm(v, A, full; B1=left, B2=right)) ≈ norm(projected)^2
+
+    mixed = MixedTensorBasis(dims=[2, 3])
+    psi = normalize([1.0, 0, 0, 0, 1, 0])
+    @test EDKit.schmidt(psi, 1:2, mixed) ≈ reshape(psi, 6, 1)
+    @test EDKit.schmidt(psi, Int[], mixed) ≈ reshape(psi, 1, 6)
+    @test ent_S(psi, 1:2, mixed) ≈ 0 atol=1e-14
+    @test mutual_information(psi, [1], [2], mixed) ≈ 2log(2)
+end
+
+@testset "Fermionic momentum orbit amplitudes" begin
+    L, N = 4, 2
+    full = TensorBasis(; L)
+    T = zeros(size(full)...)
+    dgt = similar(full.dgt)
+    for j in 1:size(full, 1)
+        change!(full, j, dgt)
+        sum(dgt) == N || continue
+        sign = iszero(dgt[end]) ? 1 : -1
+        T[index(circshift(dgt, 1)), j] = sign
+    end
+    rng = MersenneTwister(12)
+    for k in 0:L-1
+        B = TranslationalFermionBasis(; L, N, k)
+        E = EDKit.basis_embedding(B)
+        @test E ≈ sector_embedding(B)
+        @test E' * E ≈ I
+        @test T * E ≈ cis(-2π * k / L) * E
+        v = normalize(randn(rng, ComplexF64, size(B, 1)))
+        @test EDKit.schmidt(v, [2, 4], B) ≈ EDKit.schmidt(E * v, [2, 4], full)
+    end
+end
+
+@testset "Orbit expansion follows the source sector" begin
+    L = 32
+    full_charge = ProjectedBasis(; L, N=L-1)
+    source = TranslationalBasis(; L, N=L-1, k=1)
+    overlap = DoubleBasis(full_charge, source)
+    @test size(overlap) == (L, 1)
+    @test abs.(overlap([1.0])) ≈ fill(inv(sqrt(L)), L)
+    @test symmetrizer(overlap) * [1.0] ≈ overlap([1.0])
+
+    for dtype in (Int32, Int128), base in (2, 3)
+        B = TranslationalBasis(dtype; L=6, a=2, base, k=1)
+        @test EDKit.basis_embedding(B) ≈ sector_embedding(B)
+    end
+end
+
+@testset "Rényi entropy near one and at large orders" begin
+    p = [0.75, 0.25]
+    psi = [sqrt(p[1]), 0, 0, sqrt(p[2])]
+    for α in (prevfloat(1.0), nextfloat(1.0), 1.0001, -2.0, 10_000.0, -Inf, Inf)
+        expected = if isinf(α)
+            -log(α > 0 ? maximum(p) : minimum(p))
+        else
+            Float64(log(sum(big(x)^BigFloat(α) for x in p)) / (1 - BigFloat(α)))
+        end
+        @test EDKit.entropy(p; α) ≈ expected
+        @test ent_S(psi, [1], 2; α) ≈ expected
+    end
+end
+
+@testset "Dilute onsite Schmidt spectra retain the full zero multiplicity" begin
+    for b in (SpinlessFermionBasis(L=9, N=1), SpinfulFermionBasis(L=5, N=(0,1)),
+              ProjectedBasis(L=6, base=3, N=1), ProjectedBasis(L=6, f=_ -> false))
+        v = random_state(b)
+        for cut in ([3, 1, 5], Int[], collect(1:length(b)))
+            expected = svdvals(EDKit.schmidt(v, cut, b))
+            @test EDKit.ent_spec(v, cut, b) ≈ expected
+            @test ent_S(v, cut, b) ≈ EDKit.entropy(expected.^2) atol=1e-13
+        end
+    end
+end

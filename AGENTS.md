@@ -14,7 +14,8 @@
 - `src/Operator.jl`: many-body operator assembly and application
 - `src/LinearMap.jl`: `DoubleBasis`, `symmetrizer`, and overlap maps
 - `src/Schmidt.jl`: entanglement and Schmidt decomposition
-- `src/ITensors/`: ITensor/MPS/MPO bridge and Pauli-space tools
+- `src/ITensors/`: bridge function declarations and core matrix/Pauli tools
+- `ext/`: optional ITensors and ITensorMPS methods for tensors, MPS/MPOs, and gates
 - `src/algorithms/`: Lindblad and QIM workflows
 
 ## Canonical Entry Points
@@ -39,8 +40,6 @@
 
 - full tests:
   `~/.juliaup/bin/julia --project -e 'using Pkg; Pkg.test()'`
-- direct test entrypoint:
-  `~/.juliaup/bin/julia --project test/runtests.jl`
 - docs build:
   `~/.juliaup/bin/julia --project=docs docs/make.jl`
 

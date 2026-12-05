@@ -64,6 +64,8 @@ function (judge::TranslationFlipJudge)(dgt::AbstractVector{<:Integer}, i::Intege
         isone(judge.P) || return (false, 0.0)
     end
 
+    isnothing(judge.F) || judge.F(judge.B .- 1 .- dgt) || return (false, 0.0)
+
     # Cycle digits
     for n in 1:judge.L-1
         circshift!(dgt, judge.A)
@@ -85,6 +87,9 @@ function (judge::TranslationFlipJudge)(dgt::AbstractVector{<:Integer}, i::Intege
             iszero(mod(n * judge.K , judge.L)) || return (false, 0.0)
             R = n 
             break
+        end
+        if !isnothing(judge.F)
+            (judge.F(dgt) && judge.F(judge.B .- 1 .- dgt)) || return (false, 0.0)
         end
     end
 

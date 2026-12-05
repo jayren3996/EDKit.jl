@@ -143,6 +143,24 @@ end
     @test Array(steadystate(lb)) ≈ Array(ρdense)
     @test Array(steadystate(H, jumps)) ≈ Array(ρdense)
 
+    # Measure stationarity of the actual returned matrix for either solver.
+    for method in (:dense, :krylov)
+        dm, diag = steadystate(A; method, return_diagnostics=true)
+        @test diag.converged
+        @test diag.residual_norm ≈ norm(A * dm.ρ)
+        @test diag.relative_residual ≈ norm(A * dm.ρ) / norm(dm.ρ)
+    end
+
+    # A generic driven nine-level system needs more than one Arnoldi cycle.
+    rng = MersenneTwister(9)
+    raw = randn(rng, ComplexF64, 9, 9)
+    A9 = LiouvillianMap((raw + raw') / 2, [randn(rng, ComplexF64, 9, 9)])
+    dm, diag = @test_logs match_mode=:any (:warn, r"selected state failed the convergence check") steadystate(
+        A9; method=:krylov, maxiter=1, howmany=1, return_diagnostics=true)
+    @test !diag.converged
+    @test diag.relative_residual ≈ norm(A9 * dm.ρ) / norm(dm.ρ)
+    @test diag.relative_residual > 1e-12
+
     # Unknown method errors.
     @test_throws ArgumentError steadystate(A; method=:bogus)
 end
